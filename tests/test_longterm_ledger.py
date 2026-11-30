@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -20,6 +20,10 @@ def at(day, hour=9):
     return datetime(2026, 11, day, hour, tzinfo=timezone.utc)
 
 
+def at_kst(day, hour, minute=0):
+    return datetime(2026, 11, day, hour, minute, tzinfo=timezone(timedelta(hours=9)))
+
+
 def row(number, decision="BUY_RECOMMENDATION", **fields):
     return {"symbol": f"{number:06}", "name": f"Issuer {number}", "rank": number,
             "action_decision": decision, **fields}
@@ -38,19 +42,27 @@ class LongTermLedgerTests(unittest.TestCase):
                                    source_database=self.stock.database_path)
         self.ledger = LongTermAccounts(self.root)
 
-    def report(self, day, candidates=(), evaluations=None, *, hour=9, **fields):
+    def report(self, day, candidates=(), evaluations=None, *, hour=9, observed=None, **fields):
         identifier = f"UR-{day * 24 + hour:024x}"
+        timestamp = observed or at(day, hour)
         self.source.put("unified_report", "ALL", {
-            "report_id": identifier, "contract": "UNIFIED_RESEARCH_V1", "as_of": at(day, hour).isoformat(),
+            "report_id": identifier, "contract": "UNIFIED_RESEARCH_V1", "as_of": timestamp.isoformat(),
             "expected_price_session": at(day).date().isoformat(), "candidates": list(candidates),
             "evaluations": list(candidates if evaluations is None else evaluations), **fields,
-        }, observed_at=at(day, hour))
+        }, observed_at=timestamp)
         return identifier
 
     def bar(self, day, number, price="100000", volume=1, source="KRX_OPEN_API", observed=None):
         value = Decimal(price)
         self.stock.save_bars([OHLCV(f"{number:06}", date(2026, 11, day), value, value, value, value,
                                    volume, source, observed or at(day, 8))])
+
+    def calendar(self, day, observed):
+        close = at_kst(day, 15, 30)
+        self.source.put("market_calendar", "KR", {"source": "TOSS_SECURITIES_OPEN_API", "calendar": {
+            "today": {"date": close.date().isoformat(),
+                      "integrated": {"regularMarket": {"endTime": close.isoformat()}}},
+        }}, observed_at=observed)
 
     def test_forward_start_rank_limit_floor_fees_and_idempotency(self):
         self.report(9, [row(99)])
@@ -178,6 +190,61 @@ class LongTermLedgerTests(unittest.TestCase):
         self.assertEqual([item["review_status"] for item in result["positions"]],
                          ["HOLD_NO_EXIT_TRIGGER", "REVIEW_REQUIRED"])
 
+    def test_morning_batch_settles_previous_close_before_applying_morning_report(self):
+        initial_report = self.report(10, [row(1), row(2)])
+        self.ledger.initialize(now=at(10))
+        self.bar(11, 1, observed=at_kst(12, 8, 25))
+        self.bar(11, 2, observed=at_kst(12, 8, 45))
+        self.calendar(12, observed=at_kst(12, 8, 10))
+        morning_report = self.report(12, [row(3)], [row(1, "EXCLUDED"), row(2, "WATCH")],
+                                     observed=at_kst(12, 8, 47), expected_price_session="2026-11-11")
+
+        result = self.ledger.refresh(now=at_kst(12, 8, 55))
+
+        self.assertEqual([(fill["symbol"], fill["trade_date"], fill["report_id"]) for fill in result["fills"]],
+                         [("000001", "2026-11-11", initial_report), ("000002", "2026-11-11", initial_report)])
+        self.assertEqual([(point["date"], point["total_assets"]) for point in result["equity"]],
+                         [("2026-11-11", "9994300")])
+        self.assertEqual(result["latest_report"]["report_id"], morning_report)
+        self.assertEqual([(order["side"], order["symbol"], order["report_id"]) for order in result["pending"]],
+                         [("SELL", "000001", morning_report), ("BUY", "000003", morning_report)])
+        self.assertEqual(result["missing_close_count"], 0)
+        self.assertEqual([(position["mark_date"], position["close_missing"]) for position in result["positions"]],
+                         [("2026-11-11", False), ("2026-11-11", False)])
+        self.assertEqual(result, self.ledger.refresh(now=at_kst(12, 8, 55)))
+        later_run = self.ledger.refresh(now=at_kst(12, 9, 5))
+        self.assertEqual(later_run["updated_at"], "2026-11-12T00:05:00+00:00")
+        self.assertEqual(later_run, {**result, "updated_at": later_run["updated_at"]})
+        self.assertEqual(later_run, self.ledger.account())
+
+    def test_morning_batch_recovers_missing_close_and_mark_after_collection(self):
+        self.report(10, [row(1), row(2)])
+        self.ledger.initialize(now=at(10))
+        self.bar(11, 1)
+        self.ledger.refresh(now=at(11))
+        self.calendar(12, observed=at_kst(12, 8, 10))
+
+        missing = self.ledger.refresh(now=at_kst(12, 20))
+        self.assertEqual([(order["symbol"], order["status"], order["reason"]) for order in missing["pending"]],
+                         [("000002", "PENDING", "PENDING_UNTRADABLE_CLOSE")])
+        self.assertTrue(missing["positions"][0]["close_missing"])
+        self.assertEqual(missing["missing_close_count"], 1)
+        self.assertIsNone(missing["metrics"]["total_assets"])
+
+        self.bar(12, 1, observed=at_kst(13, 8, 25))
+        self.bar(12, 2, observed=at_kst(13, 8, 45))
+        self.calendar(13, observed=at_kst(13, 8, 10))
+        result = self.ledger.refresh(now=at_kst(13, 8, 55))
+
+        self.assertEqual([(fill["symbol"], fill["trade_date"]) for fill in result["fills"]],
+                         [("000001", "2026-11-11"), ("000002", "2026-11-12")])
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(result["missing_close_count"], 0)
+        self.assertEqual([(position["mark_date"], position["close_missing"]) for position in result["positions"]],
+                         [("2026-11-12", False), ("2026-11-12", False)])
+        self.assertEqual([(point["date"], point["total_assets"]) for point in result["equity"]],
+                         [("2026-11-11", "9997150"), ("2026-11-12", "9994300")])
+
     def test_risk_evidence_cancels_before_close_while_paused_exits_still_settle(self):
         self.report(10, [row(1), row(2)])
         self.ledger.initialize(now=at(10))
@@ -217,6 +284,18 @@ class LongTermLedgerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 LongTermAccounts(self.root).initialize(now=at(10))
         self.assertEqual(original, self.stock.database_path.read_bytes())
+
+
+class LongTermPaperTimerTests(unittest.TestCase):
+    def test_timer_runs_after_weekday_and_saturday_krx_collection(self):
+        timer = Path(__file__).resolve().parents[1] / "engine/deploy/dashboard/longterm-paper.timer"
+        timer_section = timer.read_text(encoding="utf-8").split("[Timer]", 1)[1].split("[", 1)[0]
+        self.assertEqual(timer_section.strip().splitlines(), [
+            "OnCalendar=Mon..Fri *-*-* 08:55:00 Asia/Seoul",
+            "OnCalendar=Sat *-*-* 12:15:00 Asia/Seoul",
+            "Persistent=true",
+            "Unit=longterm-paper.service",
+        ])
 
 
 if __name__ == "__main__":

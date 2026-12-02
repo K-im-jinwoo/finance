@@ -145,6 +145,11 @@ class OpsDaytradeTests(unittest.TestCase):
             ))
         result = daytrade.read_daytrade_session(self.root, "2026-11-26")
         self.assertEqual(result["live_settings"], {"max_daily_entries": 7})
+        public = daytrade.read_public_settings({"scanner_config": {
+            "min_change_rate_bps": "-100", "max_change_rate_bps": "2000",
+            "max_market_cap": "-1", "min_price": "NaN",
+        }})
+        self.assertEqual(public, {"scanner_config": {"min_change_rate_bps": "-100", "max_change_rate_bps": "2000"}})
 
     def test_closed_wal_report_does_not_create_sqlite_sidecars(self):
         path = self.day_session("2026-11-26")

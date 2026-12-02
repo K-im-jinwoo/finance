@@ -63,6 +63,34 @@ class ScreeningTests(unittest.TestCase):
         value['metadata_valid_until']=(instant(NOW)-timedelta(seconds=1)).isoformat()
         self.assertFalse(self.scan(value).selected)
 
+    def test_change_rate_filter_boundaries_fallback_and_fail_closed(self):
+        def scan_price(price_payload, **config):
+            snap = ranking([(CODE, price_payload['lastPrice'], '2000000')])
+            snap['rankings'][0]['price'] = price_payload
+            return scan_rankings(snap, now=NOW, config=scanner_config(require_common_stock=True, **config),
+                risk_meta={CODE: stock()})
+
+        limits = dict(min_change_rate_bps='0', max_change_rate_bps='2000')
+        self.assertTrue(scan_price({'lastPrice': '10000', 'basePrice': '10000', 'changeRate': '0'}, **limits).selected)
+        self.assertTrue(scan_price({'lastPrice': '12000', 'basePrice': '10000', 'changeRate': '0.20'}, **limits).selected)
+        self.assertIn('LOW_CHANGE_RATE',
+            scan_price({'lastPrice': '9999', 'basePrice': '10000', 'changeRate': '-0.0001'}, **limits).rejected[0]['reasons'])
+        self.assertIn('HIGH_CHANGE_RATE',
+            scan_price({'lastPrice': '12001', 'basePrice': '10000', 'changeRate': '0.2001'}, **limits).rejected[0]['reasons'])
+        self.assertTrue(scan_price({'lastPrice': '9900', 'changeRate': '-0.01'},
+            min_change_rate_bps='-100', max_change_rate_bps='2000').selected)
+        self.assertTrue(scan_price({'lastPrice': '10500', 'basePrice': '10000', 'changeRate': None}, **limits).selected)
+        self.assertIn('LOW_CHANGE_RATE',
+            scan_price({'lastPrice': '9900', 'basePrice': '10000', 'changeRate': None}, **limits).rejected[0]['reasons'])
+        self.assertIn('CHANGE_RATE_UNAVAILABLE',
+            scan_price({'lastPrice': '10000', 'basePrice': '0', 'changeRate': None}, **limits).rejected[0]['reasons'])
+        self.assertIn('CHANGE_RATE_UNAVAILABLE',
+            scan_price({'lastPrice': '10000'}, **limits).rejected[0]['reasons'])
+        for bad in ({'min_change_rate_bps': '200', 'max_change_rate_bps': '100'},
+                    {'min_change_rate_bps': 'NaN'}, {'max_change_rate_bps': True}, {'min_change_rate_bps': 0.5}):
+            with self.assertRaises(ValueError):
+                scanner_config(**bad)
+
     def test_live_stream_preserves_stock_reference_metadata(self):
         with tempfile.TemporaryDirectory() as root, LivePaperSession(root,websocket_slot_available=True,
                 scanner_config={'require_common_stock':True}) as s:
@@ -299,7 +327,9 @@ class LifecycleTests(unittest.TestCase):
                         if code=='069500':value['securityType']='ETF'
                         rows.append(value)
                     return HttpResult(200,{'result':rows},{})
-                rows=ranking([('123456','10000','300000000'),('069500','10000','400000000'),('005930','250000','200000000')],at=now[0].isoformat())
+                rows=ranking([('123456','10000','300000000'),('654321','10000','350000000'),('069500','10000','400000000'),('005930','250000','200000000')],at=now[0].isoformat())
+                for item in rows['rankings']:
+                    item['price']['changeRate'] = '-0.02' if item['symbol'] == '654321' else '0.02'
                 return HttpResult(200,{'result':{k:v for k,v in rows.items() if k!='scope'}},{})
         class Socket:
             ack=None

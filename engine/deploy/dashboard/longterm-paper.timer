@@ -1,8 +1,9 @@
 [Unit]
-Description=Update the long-term paper ledger after the Korean market and research refresh
+Description=Update the long-term paper ledger after scheduled KRX data collection
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 20:00:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 08:55:00 Asia/Seoul
+OnCalendar=Sat *-*-* 12:15:00 Asia/Seoul
 Persistent=true
 Unit=longterm-paper.service
 

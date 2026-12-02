@@ -31,6 +31,8 @@ class ScannerConfig:
     max_price: str | Decimal | None = None
     min_market_cap: str | Decimal | None = None
     max_market_cap: str | Decimal | None = None
+    min_change_rate_bps: str | Decimal | None = None
+    max_change_rate_bps: str | Decimal | None = None
 
     def __post_init__(self):
         for key in ("min_price", "min_turnover", "max_spread_bps"):
@@ -47,6 +49,12 @@ class ScannerConfig:
                 object.__setattr__(self,key,number(getattr(self,key),positive=True))
         if self.min_market_cap is not None and self.max_market_cap is not None and self.min_market_cap > self.max_market_cap:
             raise ValueError('market-cap minimum exceeds maximum')
+        for key in ('min_change_rate_bps', 'max_change_rate_bps'):
+            if getattr(self, key) is not None:
+                object.__setattr__(self, key, number(getattr(self, key), allow_negative=True))
+        if (self.min_change_rate_bps is not None and self.max_change_rate_bps is not None
+                and self.min_change_rate_bps > self.max_change_rate_bps):
+            raise ValueError('change-rate minimum exceeds maximum')
 
 
 def stock_reference_reasons(metadata, *, now):
@@ -182,10 +190,15 @@ def _snapshot(snapshot, *, config, now, label):
         if raw_price is not None and (not isinstance(raw_price, dict) or "lastPrice" not in raw_price):
             raise ValueError("ranking price.lastPrice required")
         price = number(raw_price["lastPrice"], positive=True) if raw_price is not None else None
+        base_price = (number(raw_price["basePrice"])
+                      if raw_price is not None and raw_price.get("basePrice") is not None else None)
+        change_rate_bps = (number(raw_price["changeRate"], allow_negative=True) * Decimal("10000")
+                           if raw_price is not None and raw_price.get("changeRate") is not None else None)
         name = extra.get("name")
         if name is not None and not isinstance(name, str):
             raise ValueError("ranking name must be text")
-        rows[row["symbol"]] = {**row, "rank": rank, "price": price, "name": name}
+        rows[row["symbol"]] = {**row, "rank": rank, "price": price, "base_price": base_price,
+                               "change_rate_bps": change_rate_bps, "name": name}
     return event, rows
 
 
@@ -251,6 +264,16 @@ def scan_rankings(turnover_snapshot, volume_snapshot=None, *, config, now,
         amount = number(row["trading_amount"])
         if amount < config.min_turnover:
             reasons.append("LOW_TURNOVER")
+        if config.min_change_rate_bps is not None or config.max_change_rate_bps is not None:
+            change_rate_bps = row.get("change_rate_bps")
+            if change_rate_bps is None and row.get("base_price") and row["base_price"] > 0 and price is not None:
+                change_rate_bps = (price - row["base_price"]) * Decimal("10000") / row["base_price"]
+            if change_rate_bps is None:
+                reasons.append("CHANGE_RATE_UNAVAILABLE")
+            elif config.min_change_rate_bps is not None and change_rate_bps < config.min_change_rate_bps:
+                reasons.append("LOW_CHANGE_RATE")
+            elif config.max_change_rate_bps is not None and change_rate_bps > config.max_change_rate_bps:
+                reasons.append("HIGH_CHANGE_RATE")
         spread = book["spread_bps"]
         if spread is not None and spread > config.max_spread_bps:
             reasons.append("WIDE_SPREAD")

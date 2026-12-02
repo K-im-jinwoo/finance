@@ -150,6 +150,10 @@ def _clean_record(row, index, quality):
             if "price" in item:
                 item["price"] = _only(item["price"], ("lastPrice", "basePrice", "changeRate"))
                 number(item["price"].get("lastPrice"), positive=True)
+                if item["price"].get("basePrice") is not None:
+                    number(item["price"]["basePrice"])
+                if item["price"].get("changeRate") is not None:
+                    number(item["price"]["changeRate"], allow_negative=True)
             public_rows.append(item)
         public = {"rankedAt":result.get("rankedAt"), "rankings":public_rows}
         rankings_event(public, **kwargs)

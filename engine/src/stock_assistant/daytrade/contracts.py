@@ -19,15 +19,17 @@ def instant(value):
     return value.astimezone(timezone.utc)
 
 
-def number(value, *, positive=False):
+def number(value, *, positive=False, allow_negative=False):
+    if positive and allow_negative:
+        raise ValueError("positive and allow_negative cannot both be true")
     if isinstance(value, (bool, float)):
         raise ValueError("decimal string or integer required")
     try:
         result = Decimal(value)
     except (InvalidOperation, TypeError, ValueError):
         raise ValueError("invalid decimal") from None
-    if not result.is_finite() or result < 0 or (positive and result == 0):
-        raise ValueError("finite non-negative decimal required")
+    if not result.is_finite() or (not allow_negative and result < 0) or (positive and result <= 0):
+        raise ValueError("finite decimal in allowed range required")
     return result
 
 

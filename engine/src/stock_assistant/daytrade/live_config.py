@@ -4,7 +4,8 @@
 def live_settings():
     return {'quality':{'ranking_max_age_seconds':90,'quote_max_age_seconds':5},
         'scanner_config': {'max_watch':8, 'require_common_stock':True,'ranking_max_age_seconds':90,'quote_max_age_seconds':5,
-        'max_price':'200000', 'min_market_cap':'50000000000','max_market_cap':'10000000000000'},
+        'max_price':'200000', 'min_market_cap':'50000000000','max_market_cap':'10000000000000',
+        'min_change_rate_bps':'0','max_change_rate_bps':'2000'},
         'strategy_config': {'min_bid_volume':'1','min_bid_notional':'5000000','quote_max_age_seconds':5,
             'entry_start_hhmm':'09:05','min_hold_seconds_for_weak_exit':180,
             'volume_spike_ratio':'1.8','max_ask_bid_volume_ratio':'1.5','breakout_lookback_bars':10,

@@ -29,8 +29,9 @@ SESSION_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 CONFIG_KEYS = {
     "quality": ("candle_max_age_seconds", "quote_max_age_seconds", "ranking_max_age_seconds"),
     "scanner_config": ("max_watch", "require_common_stock", "max_price", "min_price", "min_turnover",
-                       "max_spread_bps", "min_market_cap", "max_market_cap", "ranking_max_age_seconds",
-                       "quote_max_age_seconds"),
+                       "max_spread_bps", "min_market_cap", "max_market_cap",
+                       "min_change_rate_bps", "max_change_rate_bps",
+                       "ranking_max_age_seconds", "quote_max_age_seconds"),
     "strategy_config": ("profile", "min_candles", "min_bid_volume", "min_bid_notional", "quote_max_age_seconds",
                         "candle_max_age_seconds", "entry_start_hhmm", "min_hold_seconds_for_weak_exit",
                         "volume_spike_ratio", "max_ask_bid_volume_ratio", "breakout_lookback_bars", "max_spread_bps",
@@ -64,6 +65,9 @@ def _public_setting(key, value):
         return isinstance(value, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is not None
     if key in {"require_common_stock", "weak_exit_enabled"}:
         return type(value) is bool
+    if key in {"min_change_rate_bps", "max_change_rate_bps"}:
+        return (type(value) is int and -10**20 <= value <= 10**20
+                or isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,20}(?:\.[0-9]{1,12})?", value) is not None)
     return (type(value) is int and 0 <= value <= 10**20
             or isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]{1,12})?", value) is not None)
 

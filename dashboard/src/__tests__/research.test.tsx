@@ -5,6 +5,7 @@ import Research from '../pages/Research'
 
 const latest = 'UR-aaaaaaaaaaaaaaaaaaaaaaaa'
 const previous = 'UR-bbbbbbbbbbbbbbbbbbbbbbbb'
+const archive = 'R-20261125T1100Z-AB12CD34'
 const asOf = '2026-11-25T20:00:00+09:00'
 const row = {
   symbol: '005930', name: '삼성전자', action_decision: 'WATCH', label: '관찰',
@@ -26,6 +27,21 @@ const history = Array.from({ length: 59 }, (_, index) => ({
   sma5: index < 4 ? null : bar.sma5, sma20: index < 19 ? null : bar.sma20, sma60: null,
   atr14: index < 14 ? null : bar.atr14, rsi14: index < 14 ? null : 51.3, volume_ratio: index < 20 ? null : bar.volume_ratio,
 }))
+
+it('opens an archived source report by ID without requiring the unified report database', async () => {
+  window.history.replaceState(null, '', `/research?report=${archive}&symbol=005930`)
+  const fetchMock = vi.fn(async (path: string) => Response.json(path.endsWith(archive) ? {
+    present: true, report: { report_id: archive, as_of: asOf, legacy_candidates: [
+      { symbol: '005930', name: '검증 반도체', decision: 'BUY_RECOMMENDATION', score: '85.5', strategy: 'UNAVAILABLE' },
+    ] },
+  } : { present: false, reason: 'DATABASE_MISSING' }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<PollProvider defaultInterval={0}><Research /></PollProvider>)
+  const table = await screen.findByRole('table', { name: '아카이브 추천 종목' })
+  expect(within(table).getByRole('rowheader', { name: '검증 반도체 005930' }).getAttribute('aria-current')).toBe('true')
+  expect(within(table).getByText('85.5')).toBeTruthy()
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/research/reports/' + archive])
+})
 
 function open(options: { missing?: boolean; chartMissing?: boolean } = {}) {
   const latestSummary = { report_id: latest, as_of: asOf }

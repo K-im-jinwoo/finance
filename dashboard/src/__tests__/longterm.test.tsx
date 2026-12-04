@@ -22,12 +22,16 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function serve(readOnly: boolean) {
+function serve(readOnly: boolean, data: unknown = account, action?: () => Promise<Response>) {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => Response.json(
     path === '/api/capabilities'
       ? { read_only: readOnly, routes: ['/', '/longterm', '/daytrade', '/experiments', '/research', '/swing', '/ops'], phase_b_available: true }
-      : path === '/api/longterm/account' || init?.method === 'POST' ? account : { present: false },
+      : path === '/api/longterm/account' || init?.method === 'POST' ? data : { present: false },
   ))
+  if (action) {
+    const get = fetch.getMockImplementation()!
+    fetch.mockImplementation((path, init) => init?.method === 'POST' ? action() : get(path, init))
+  }
   vi.stubGlobal('fetch', fetch)
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   return fetch
@@ -67,4 +71,78 @@ it('shows risk and missing-price context, links the entry report chart, and post
   expect(link.getAttribute('href')).toBe('/research?report=' + id + '&symbol=005930')
   fireEvent.click(await screen.findByRole('button', { name: '일시중지' }))
   await waitFor(() => expect(api.mock.calls.some(([path, init]) => path === '/api/longterm/account/pause' && init?.method === 'POST')).toBe(true))
+})
+
+it('compares sorted finite equity marks by trading-session offsets and displays available history', async () => {
+  const marks = [
+    { date: '2026-11-16', total_assets: '1100' }, { date: '2026-11-09', total_assets: '1000' },
+    { date: '2026-11-10', total_assets: '1020' }, { date: '2026-11-11', total_assets: '1040' },
+    { date: '2026-11-12', total_assets: '1060' }, { date: '2026-11-13', total_assets: '1080' },
+    { date: '2026-11-17', total_assets: null },
+  ]
+  serve(true, { ...account, equity: marks, metrics: { ...account.metrics, return: '0.10' } })
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  const strip = await screen.findByRole('group', { name: '기간별 수익률' })
+  expect(within(strip).getByText('1거래일').parentElement?.textContent).toContain('+1.85%')
+  expect(within(strip).getByText('1주 (5거래일)').parentElement?.textContent).toContain('+10%')
+  expect(within(strip).getByText('자료 축적 중 (5/20거래일)')).toBeTruthy()
+  expect(within(strip).getByText('누적').parentElement?.textContent).toContain('+10%')
+  expect(within(strip).queryByText('확인 불가')).toBeNull()
+})
+
+it('calculates a 20-session return once both endpoints exist', async () => {
+  const equity = Array.from({ length: 21 }, (_, index) => ({ date: `2026-11-${String(index + 1).padStart(2, '0')}`,
+    total_assets: String(1000 - index * 5) }))
+  serve(true, { ...account, equity })
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  const strip = await screen.findByRole('group', { name: '기간별 수익률' })
+  expect(within(strip).getByText('1개월 (20거래일)').parentElement?.textContent).toContain('-10%')
+})
+
+it('discloses older fills and audit reports and names symbols from the ledger', async () => {
+  const reports = Array.from({ length: 11 }, (_, index) => ({
+    report_id: `UR-${index}`, as_of: `2026-11-${10 + index}T06:00:00Z`,
+    recommendation: { symbol: '035420', name: '합성 검색', rank: 1 },
+    actions: [{ symbol: '005930', action: 'MAINTAIN' }, { symbol: '035420', action: 'BUY_QUEUED' },
+      { symbol: '000660', action: 'RISK_BLOCKED' }, { symbol: '000270', action: 'REVIEW_REQUIRED' }],
+  }))
+  const fills = Array.from({ length: 11 }, (_, index) => ({
+    id: index, symbol: '000660', name: '합성 메모리', side: 'BUY', trade_date: `2026-11-${10 + index}`,
+    price: '100', quantity: 1, fee: '0',
+  }))
+  serve(true, { ...account, fills, reports, orders: [{ symbol: '000270', name: '합성 자동차', status: 'FILLED' }] })
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  const history = await screen.findByRole('region', { name: '체결·청산 이력' })
+  const audit = screen.getByRole('region', { name: '리서치 반영 이력' })
+  for (const region of [history, audit]) {
+    expect(within(region).getAllByRole('row')).toHaveLength(11)
+    fireEvent.click(within(region).getByRole('button', { name: '전체 보기 (11건)' }))
+    expect(within(region).getAllByRole('row')).toHaveLength(12)
+    fireEvent.click(within(region).getByRole('button', { name: '접기' }))
+    expect(within(region).getAllByRole('row')).toHaveLength(11)
+  }
+  const latest = within(audit).getAllByRole('row')[1]
+  expect(latest.textContent).toContain('261120')
+  fireEvent.click(within(latest).getByText('판정 4건'))
+  for (const name of ['합성 반도체 (005930)', '합성 검색 (035420)', '합성 메모리 (000660)', '합성 자동차 (000270)']) {
+    expect(within(latest).getByText(name)).toBeTruthy()
+  }
+})
+
+it.each([
+  ['RUNNING', '일시중지', '일시중지 중…'], ['PAUSED', '재개', '재개 중…'],
+  ['RUNNING', '원장 갱신', '원장 갱신 중…'], ['NO_ACCOUNT', '계좌 시작', '계좌 생성 중…'],
+])('shows busy feedback for %s / %s', async (status, label, busyLabel) => {
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  serve(false, { ...account, status }, () => pending)
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: label }))
+  expect((screen.getByRole('button', { name: busyLabel }) as HTMLButtonElement).disabled).toBe(true)
+  resolve(Response.json(account))
+  await waitFor(() => expect(screen.queryByRole('button', { name: busyLabel })).toBeNull())
 })

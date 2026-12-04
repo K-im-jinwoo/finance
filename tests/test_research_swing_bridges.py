@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from stock_assistant.backtest import SWING_POLICY
-from stock_assistant.models import OHLCV, to_json_value
+from stock_assistant.models import AssetType, CompanyKind, Market, OHLCV, Security, to_json_value
 from stock_assistant.performance import PerformanceRecord, PerformanceStatus
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
@@ -302,6 +303,76 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         all_records = get_performance(self.root)["records"]
         self.assertEqual({record["report_id"] for record in all_records}, {UR, SW, REGULAR})
         self.assertEqual(get_performance(self.root, "UR-" + "d" * 24)["records"], [])
+
+    def test_performance_enriches_tracking_with_preferred_close_and_distinct_market_sessions(self):
+        stock, _ = self.seed()
+        stock.save_securities([Security(SYMBOL, "검증 반도체", Market.KOSPI, AssetType.COMMON, CompanyKind.GENERAL, None)])
+        first, middle, latest, later = self.bars(4)
+        krx = "KRX_OPEN_API"
+        stock.save_bars([
+            replace(first, source=krx),
+            replace(middle, symbol="000660", source=krx),
+            replace(latest, source=krx),
+            replace(latest, source=krx, observed_at=latest.observed_at + timedelta(hours=1), close=Decimal("103")),
+            replace(later, source=krx, volume=0),
+            replace(later, source=krx, observed_at=later.observed_at + timedelta(hours=1), close=Decimal("0"), low=Decimal("0")),
+            replace(later, source="SYNTHETIC_FIXTURE", observed_at=later.observed_at + timedelta(hours=2)),
+            replace(middle, symbol="035420", source="SYNTHETIC_FIXTURE"),
+            replace(later, symbol="035420", source="SYNTHETIC_FIXTURE"),
+        ])
+        tracking = replace(self.record(SW, 5, PerformanceStatus.PENDING_HORIZON),
+                           entry_date=first.trade_date.isoformat(), entry_price=Decimal("100"),
+                           round_trip_cost_bps=Decimal("30"))
+        stock.save_performance_records([
+            tracking,
+            self.record(SW, 3, PerformanceStatus.PENDING_ENTRY),
+            replace(tracking, trading_days=10, entry_date=latest.trade_date.isoformat()),
+            replace(tracking, report_id=UR, entry_date=later.trade_date.isoformat()),
+            replace(tracking, symbol="035420", round_trip_cost_bps=None),
+        ])
+        records = {(row["report_id"], row["symbol"], row["trading_days"]): row
+                   for row in get_performance(self.root)["records"]}
+        current = records[SW, SYMBOL, 5]
+        self.assertEqual({key: current[key] for key in (
+            "name", "latest_close", "latest_close_date", "current_gross_return", "current_net_return", "elapsed_trading_days",
+        )}, {
+            "name": "검증 반도체", "latest_close": "103", "latest_close_date": latest.trade_date.isoformat(),
+            "current_gross_return": "0.030000", "current_net_return": "0.026910", "elapsed_trading_days": 2,
+        })
+        pending = records[SW, SYMBOL, 3]
+        self.assertEqual(pending["latest_close"], "103")
+        for key in ("current_gross_return", "current_net_return", "elapsed_trading_days"):
+            self.assertIsNone(pending[key])
+        self.assertEqual(records[SW, SYMBOL, 10]["elapsed_trading_days"], 0)
+        self.assertIsNone(records[UR, SYMBOL, 5]["elapsed_trading_days"])
+        fixture = records[SW, "035420", 5]
+        self.assertEqual(fixture["latest_close_date"], later.trade_date.isoformat())
+        self.assertEqual(fixture["current_net_return"], fixture["current_gross_return"])
+        self.assertEqual(fixture["elapsed_trading_days"], 2)
+
+    def test_performance_keeps_saved_record_when_security_and_price_rows_are_missing(self):
+        stock, _ = self.seed()
+        record = replace(self.record(SW, 5, PerformanceStatus.PENDING_HORIZON),
+                         entry_date=SESSION.isoformat(), entry_price=Decimal("100"))
+        stock.save_performance_records([record])
+        result = get_performance(self.root, SW)
+        self.assertEqual(result["records"], [to_json_value(record) | dict.fromkeys((
+            "name", "latest_close", "latest_close_date", "current_gross_return", "current_net_return", "elapsed_trading_days",
+        ))])
+
+    def test_legacy_source_report_is_read_without_unified_database_and_returns_safe_candidate_fields(self):
+        stock = StockRepository(self.stock_path)
+        stock.save_report(REGULAR, AS_OF.isoformat(), {
+            "report_id": REGULAR, "as_of": AS_OF.isoformat(), "ruleset_version": "legacy",
+            "candidates": [{"symbol": SYMBOL, "name": "검증 반도체", "decision": "BUY_RECOMMENDATION",
+                            "score": "85.5", "strategy": "MOMENTUM", "private_field": "fixture secret"}],
+        })
+        self.assertEqual(get_research_report(self.root, REGULAR), {"present": True, "report": {
+            "report_id": REGULAR, "as_of": AS_OF.isoformat(), "ruleset_version": "legacy",
+            "legacy_candidates": [{"symbol": SYMBOL, "name": "검증 반도체", "decision": "BUY_RECOMMENDATION",
+                                   "score": "85.5", "strategy": "MOMENTUM"}],
+        }})
+        self.assertFalse(list_research_reports(self.root)["present"])
 
     def test_empty_research_database_and_missing_stock_data_are_independent(self):
         _, research = self.seed()

@@ -1,5 +1,5 @@
-import { ArrowDown, ArrowUp, ChevronDown, X } from 'lucide-react'
-import { Component, useEffect, useId, useRef } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, X } from 'lucide-react'
+import { Children, cloneElement, Component, isValidElement, useEffect, useId, useRef } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { money, numeric, summaryMoney } from '../utils/formatters'
 
@@ -64,12 +64,13 @@ export function ResourceState({ loading, error }: { loading: boolean; error: str
   return error ? <p className="notice notice-danger" role="status">{error}</p> : <Skeleton />
 }
 
-export function Pnl({ value, format = numeric, signedText }: {
+export function Pnl({ value, format = numeric, signedText, emptyText = '확인 불가' }: {
   value: number | null | undefined
   format?: (value: number) => string
   signedText?: string
+  emptyText?: string
 }) {
-  if (value == null || !Number.isFinite(value)) return <span className="muted">확인 불가</span>
+  if (value == null || !Number.isFinite(value)) return <span className="muted">{emptyText}</span>
   const positive = value > 0
   const negative = value < 0
   const Icon = positive ? ArrowUp : ArrowDown
@@ -88,25 +89,33 @@ type Sort = {
   onChange: (column: number) => void
 }
 
-export function Table({ label, columns, children, sort }: {
-  label: string; columns: string[]; children: ReactNode; sort?: Sort
+export function Table({ label, columns, children, sort, numericColumns }: {
+  label: string; columns: string[]; children: ReactNode; sort?: Sort; numericColumns?: number[]
 }) {
+  const rows = numericColumns ? Children.map(children, row => {
+    if (!isValidElement<{ children: ReactNode }>(row) || row.type !== 'tr') return row
+    return cloneElement(row, {}, Children.map(row.props.children, (cell, index) => {
+      if (!numericColumns.includes(index) || !isValidElement<{ className?: string }>(cell)) return cell
+      return cloneElement(cell, { className: [cell.props.className, 'num'].filter(Boolean).join(' ') })
+    }))
+  }) : children
   return <div className="table-scroll" role="region" aria-label={label + ' 스크롤 영역'} tabIndex={0}>
     <table aria-label={label}>
       <thead>
         <tr>{columns.map((title, index) => {
           const direction = sort?.column === index ? sort.direction : undefined
-          return <th key={title} scope="col" aria-sort={direction}>
+          return <th key={title} scope="col" aria-sort={direction} className={numericColumns?.includes(index) ? 'num' : undefined}>
             {sort?.sortableColumns.includes(index)
               ? <button className="table-sort" onClick={() => sort.onChange(index)}>
                   {title} {direction === 'ascending' && <ArrowUp size={14} aria-hidden="true" />}
                   {direction === 'descending' && <ArrowDown size={14} aria-hidden="true" />}
+                  {!direction && <ArrowUpDown className="table-sort-indicator" size={12} aria-hidden="true" />}
                 </button>
               : title}
           </th>
         })}</tr>
       </thead>
-      <tbody>{children}</tbody>
+      <tbody>{rows}</tbody>
     </table>
   </div>
 }

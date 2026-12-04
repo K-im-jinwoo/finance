@@ -14,6 +14,7 @@ type Amount = number | string | null
 type Report = ReportSummary & {
   score_formula?: string
   evaluations?: Evaluation[]; candidates?: Evaluation[]
+  legacy_candidates?: { symbol: string; name?: string; decision?: string; score?: Amount; strategy?: string }[]
 }
 type NewsReference = { title?: string; url?: string | null; published_at?: string; description?: string; is_risk_signal?: boolean }
 type Evaluation = {
@@ -270,13 +271,36 @@ function Evaluations({ report, reports, symbol, setSymbol }: {
 export default function Research() {
   const { query, updateQuery } = useRouteQuery()
   const selection = query.get('report') ?? ''
-  const list = useResource<ReportList>(reportsPath)
+  const legacy = /^R-\d{8}T\d{4}Z-[A-F0-9]{8}$/.test(selection)
+  const list = useResource<ReportList>(legacy ? null : reportsPath)
   const reports = list.data?.reports ?? []
   const latest = list.data?.latest ?? reports[0]
   const id = selection || latest?.report_id
-  const detail = useResource<Presence & { report?: Report | null }>(list.data?.present && id
+  const detail = useResource<Presence & { report?: Report | null }>((legacy || list.data?.present) && id
     ? reportsPath + '/' + encodeURIComponent(id) : null)
   const report = detail.data?.present && detail.data.report?.report_id === id ? detail.data.report : null
+
+  if (legacy) {
+    const rows = report?.legacy_candidates ?? []
+    const symbol = query.get('symbol')
+    return <div className="stack research-page">
+      <header className="page-heading"><h1>이전 아카이브 보고서</h1></header>
+      <Panel title={report ? reportName(report, 'performance') : '추천 보고서'}>
+        <ResourceState loading={detail.loading} error={detail.error} />
+        {detail.data && !report && <Empty>{researchUnavailable(detail.data.reason, '보관된 추천 보고서를 찾을 수 없습니다.')}</Empty>}
+        {report && <p className="muted">추천일 {kst(report.as_of)}</p>}
+        {report && (rows.length ? <Table label="아카이브 추천 종목" columns={['종목', '판정', '전략', '점수']} numericColumns={[3]}>
+          {rows.map(row => <tr key={row.symbol} className={symbol === row.symbol ? 'research-highlight' : undefined}>
+            <th scope="row" aria-current={symbol === row.symbol ? 'true' : undefined}>{row.name ?? row.symbol}
+              {row.name && row.name !== row.symbol && <span className="mono muted"> {row.symbol}</span>}</th>
+            <td>{labelForCode(row.decision, '—')}</td>
+            <td>{row.strategy === 'UNAVAILABLE' ? '—' : labelForCode(row.strategy, '—')}</td>
+            <td>{finite(row.score) === null ? '—' : numeric(row.score)}</td>
+          </tr>)}
+        </Table> : <Empty>이 보고서에 저장된 종목이 없습니다.</Empty>)}
+      </Panel>
+    </div>
+  }
 
   return <div className="stack research-page">
     <header className="page-heading"><h1>통합 리서치 &amp; 차트</h1></header>

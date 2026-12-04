@@ -1,5 +1,6 @@
 const integerFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 0 })
 const numberFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 4 })
+const percentFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 })
 const dateFormat = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Seoul', year: '2-digit', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -69,7 +70,13 @@ export function numeric(value: unknown, unit = ''): string {
 }
 
 export function percent(value: unknown): string {
-  return numeric(value, '%')
+  const number = finite(value)
+  return number === null ? '확인 불가' : percentFormat.format(number) + '%'
+}
+
+export function feePercent(bps: unknown): string {
+  const number = finite(bps)
+  return number === null ? '확인 불가' : (number / 100).toFixed(2) + '%'
 }
 
 function kstParts(value?: string | null) {

@@ -11,9 +11,10 @@ from stock_assistant.financial_research import WEIGHTS
 from stock_assistant.indicators import price_features, wilder_atr
 from stock_assistant.models import to_json_value
 from stock_assistant.repository import _bar_from_dict
+from stock_assistant.research_repository import ReadOnlyResearchRepository
 
 from .phase_b_db import (
-    DB_ERRORS, REPORT_MODES, UNIFIED_ID, absent, count_values, dict_list, instant, read_report,
+    DB_ERRORS, PERFORMANCE_ID, REPORT_MODES, UNIFIED_ID, absent, count_values, dict_list, instant, read_report,
     read_report_summaries, readonly_database, safe_evidence, safe_url, scalar_fields,
     stock_database_path, string_list, valid_id,
 )
@@ -57,12 +58,31 @@ def list_research_reports(root):
 
 
 def get_research_report(root, report_id):
+    if valid_id(PERFORMANCE_ID, report_id) and report_id.startswith("R-"):
+        return _get_legacy_report(root, report_id)
     if not valid_id(UNIFIED_ID, report_id):
         return absent("INVALID_REPORT_ID")
     result = read_report(root, report_id, kind=_KIND, contract=_CONTRACT)
     if result["present"]:
         result["report"] = _safe_report(result["report"])
     return result
+
+
+def _get_legacy_report(root, report_id):
+    try:
+        report = ReadOnlyResearchRepository(stock_database_path(root)).get_report(report_id)
+        if report is None:
+            return absent("REPORT_NOT_FOUND")
+        safe = scalar_fields(report, "report_id as_of ruleset_version")
+        safe["legacy_candidates"] = [
+            scalar_fields(row, "symbol name decision score strategy")
+            for row in dict_list(report.get("candidates")) if valid_id(_SYMBOL, row.get("symbol"))
+        ]
+        return {"present": True, "report": safe}
+    except FileNotFoundError:
+        return absent("DATABASE_MISSING")
+    except DB_ERRORS:
+        return absent("DATABASE_UNAVAILABLE")
 
 
 def _safe_report(report):

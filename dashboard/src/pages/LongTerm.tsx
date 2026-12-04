@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { postJson, useCapabilities, useRefresh, useResource } from '../api/client'
 import { AppLink } from '../components/AppLink'
 import { EquityDrawdownChart } from '../components/Charts'
 import { Badge, Empty, MetricGrid, Panel, Pnl, ResourceState, Skeleton, SummaryMoney, Table } from '../components/ui'
-import { finite, kst, money, numeric, percent, summaryMoney } from '../utils/formatters'
+import { feePercent, finite, kst, money, numeric, percent, summaryMoney } from '../utils/formatters'
 import { evidenceText, labelForCode, reportName } from '../utils/labels'
 import '../styles/longterm.css'
 
@@ -84,7 +84,8 @@ function TradeSide({ side }: { side: Order['side'] }) {
 
 function Positions({ positions }: { positions: Position[] }) {
   return <Panel title="보유 종목">
-    {positions.length ? <Table label="보유 종목" columns={['종목', '편입일 · 편입가', '최근 종가', '수량', '평가금액 · 비중', '평가손익 · 수익률', '최근 리서치']}>
+    {positions.length ? <Table label="보유 종목" columns={['종목', '편입일 · 편입가', '최근 종가', '수량', '평가금액 · 비중', '평가손익 · 수익률', '최근 리서치']}
+      numericColumns={[1, 2, 3, 4, 5]}>
       {positions.map(position => <tr key={position.symbol}>
         <th scope="row"><AppLink className="action-link longterm-symbol" href={reportLink(position.entry_report_id, position.symbol)}>
           <strong>{position.name}</strong><span className="mono">{position.symbol}</span>
@@ -125,11 +126,23 @@ function PendingOrders({ orders }: { orders: Order[] }) {
   </Panel>
 }
 
+const historyLimit = 10
+
+function HistoryToggle({ count, expanded, onToggle }: { count: number; expanded: boolean; onToggle: () => void }) {
+  return count > historyLimit && <div><button type="button" aria-expanded={expanded} onClick={onToggle}>
+    {expanded ? '접기' : `전체 보기 (${numeric(count, '건')})`}
+  </button></div>
+}
+
 function TradeHistory({ fills, orders }: { fills: Fill[]; orders: Order[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const [cancellationsExpanded, setCancellationsExpanded] = useState(false)
+  const latest = [...fills].sort((a, b) => b.trade_date.localeCompare(a.trade_date) || b.id - a.id)
   const cancellations = orders.filter(order => order.status === 'CANCELLED').reverse()
   return <Panel title="체결·청산 이력">
-    {fills.length ? <Table label="체결·청산 이력" columns={['체결일', '구분', '종목', '종가 · 수량', '거래비용', '실현손익']}>
-      {[...fills].reverse().map(fill => <tr key={fill.id}>
+    {latest.length ? <Table label="체결·청산 이력" columns={['체결일', '구분', '종목', '종가 · 수량', '거래비용', '실현손익']}
+      numericColumns={[3, 4, 5]}>
+      {latest.slice(0, expanded ? latest.length : historyLimit).map(fill => <tr key={fill.id}>
         <td className="mono">{fill.trade_date}</td>
         <td><TradeSide side={fill.side} /></td>
         <th scope="row">{fill.name} <span className="mono muted">{fill.symbol}</span></th>
@@ -138,42 +151,83 @@ function TradeHistory({ fills, orders }: { fills: Fill[]; orders: Order[] }) {
         <td>{fill.side === 'SELL' ? <Pnl value={finite(fill.realized_pnl)} format={money} /> : '—'}</td>
       </tr>)}
     </Table> : <Empty>아직 체결된 거래가 없습니다.</Empty>}
+    <HistoryToggle count={latest.length} expanded={expanded} onToggle={() => setExpanded(value => !value)} />
     {!!cancellations.length && <details>
       <summary>취소된 매수 {cancellations.length}건</summary>
       <Table label="취소된 매수" columns={['종목', '신호 기준일', '취소 사유']}>
-        {cancellations.map(order => <tr key={order.id}>
+        {cancellations.slice(0, cancellationsExpanded ? cancellations.length : historyLimit).map(order => <tr key={order.id}>
           <th scope="row">{order.name} <span className="mono muted">{order.symbol}</span></th>
           <td className="mono">{order.signal_date}</td>
           <td>{labels[order.reason] ?? evidenceText(order.reason)}{order.cancellation_report_id &&
             <div><AppLink className="action-link" href={reportLink(order.cancellation_report_id)}>취소 근거 보고서</AppLink></div>}</td>
         </tr>)}
       </Table>
+      <HistoryToggle count={cancellations.length} expanded={cancellationsExpanded} onToggle={() => setCancellationsExpanded(value => !value)} />
     </details>}
   </Panel>
 }
 
-function ReportAudit({ reports }: { reports: Report[] }) {
+function ReportAudit({ reports, names }: { reports: Report[]; names: Map<string, string> }) {
+  const [expanded, setExpanded] = useState(false)
+  const latest = [...reports].sort((a, b) => Date.parse(b.as_of) - Date.parse(a.as_of))
   return <Panel title="리서치 반영 이력">
-    {reports.length ? <Table label="리서치 반영 이력" columns={['보고서', '판정 기준', '반영 결과']}>
-      {reports.map(report => <tr key={report.report_id}>
+    {latest.length ? <div className="longterm-audit"><Table label="리서치 반영 이력" columns={['보고서', '판정 기준', '반영 결과']}>
+      {latest.slice(0, expanded ? latest.length : historyLimit).map(report => <tr key={report.report_id}>
         <th scope="row"><AppLink className="action-link mono" href={reportLink(report.report_id)} title={report.report_id}>{reportName(report, 'research', reports)}</AppLink></th>
         <td className="mono">{kst(report.as_of)}</td>
         <td>{report.actions.length ? <details>
           <summary>판정 {report.actions.length}건</summary>
           <ul className="reason-list">
             {report.actions.map(({ symbol, action, reason }) => <li key={symbol + action}>
-              <span className="mono">{symbol}</span> {labels[action] ?? action}
+              <span>{names.has(symbol) ? `${names.get(symbol)} (${symbol})` : symbol}</span> {labels[action] ?? action}
               {reason && ' · ' + (labels[reason] ?? evidenceText(reason))}
             </li>)}
           </ul>
         </details> : '주문 또는 보유 변경 없음'}</td>
       </tr>)}
-    </Table> : <Empty>원장에 반영된 통합 리서치 보고서가 없습니다.</Empty>}
+    </Table></div> : <Empty>원장에 반영된 통합 리서치 보고서가 없습니다.</Empty>}
+    <HistoryToggle count={latest.length} expanded={expanded} onToggle={() => setExpanded(value => !value)} />
   </Panel>
+}
+
+function securityNames(data: LongTermAccount) {
+  const names = new Map<string, string>()
+  for (const row of [...data.reports.map(report => report.recommendation), ...data.orders, ...data.fills, ...data.positions]) {
+    if (row?.name && row.name !== row.symbol) names.set(row.symbol, row.name)
+  }
+  return names
+}
+
+function PeriodReturns({ equity, cumulative }: { equity: Mark[]; cumulative?: Scalar }) {
+  const heading = useId()
+  const points = equity.flatMap(mark => {
+    const assets = finite(mark.total_assets)
+    return mark.date && assets !== null ? [{ date: mark.date, assets }] : []
+  }).sort((a, b) => a.date.localeCompare(b.date))
+  const latest = points.at(-1)
+  const available = Math.max(0, points.length - 1)
+  const periods = [[1, '1거래일'], [5, '1주 (5거래일)'], [20, '1개월 (20거래일)']] as const
+  return <div className="period-returns" role="group" aria-labelledby={heading}>
+    <h3 id={heading}>기간별 수익률</h3>
+    <dl>
+      {periods.map(([days, label]) => {
+        const previous = points.at(-1 - days)
+        return <div key={days}><dt>{label}</dt><dd>
+          {latest && previous ? <Pnl value={previous.assets > 0 ? (latest.assets / previous.assets - 1) * 100 : null} format={percent} emptyText="—" />
+            : <span className="muted">자료 축적 중 ({available}/{days}거래일)</span>}
+        </dd></div>
+      })}
+      <div><dt>누적</dt><dd><Pnl value={ratioPercent(cumulative)} format={percent} emptyText="자료 축적 중" /></dd></div>
+    </dl>
+  </div>
 }
 
 const accountPath = '/api/longterm/account'
 type Action = 'init' | 'pause' | 'resume' | 'refresh'
+const actionText: Record<Action, [label: string, busy: string]> = {
+  init: ['계좌 시작', '계좌 생성 중…'], pause: ['일시중지', '일시중지 중…'],
+  resume: ['재개', '재개 중…'], refresh: ['원장 갱신', '원장 갱신 중…'],
+}
 
 export default function LongTerm() {
   const account = useResource<LongTermAccount>(accountPath)
@@ -184,6 +238,7 @@ export default function LongTerm() {
   const data = account.data
   const metrics = data?.metrics
   const policy = data?.policy
+  const controls: Action[] = data?.status === 'NO_ACCOUNT' ? ['init'] : [data?.status === 'RUNNING' ? 'pause' : 'resume', 'refresh']
 
   async function apply(action: Action) {
     setBusy(action)
@@ -209,17 +264,14 @@ export default function LongTerm() {
         {data && <span><LongTermStatus status={data.status} /></span>}
         {policy && <>
           <span>다음 거래일 종가</span><span>최대 {policy.max_positions}종목</span>
-          <span className="amount">수수료 {(policy.round_trip_bps / 100).toFixed(2)}%</span>
+          <span className="amount">수수료 {feePercent(policy.round_trip_bps)}</span>
         </>}
       </div>}
       {data?.updated_at && <span className="mono muted">최근 갱신 {kst(data.updated_at)}</span>}
       {capability?.read_only === false && data && <div className="cluster longterm-actions">
-        {data.status === 'NO_ACCOUNT' ? <button disabled={busy !== null} onClick={() => void apply('init')}>계좌 시작</button> : <>
-          <button disabled={busy !== null} onClick={() => void apply(data.status === 'RUNNING' ? 'pause' : 'resume')}>
-            {data.status === 'RUNNING' ? '일시중지' : '재개'}
-          </button>
-          <button disabled={busy !== null} onClick={() => void apply('refresh')}>원장 갱신</button>
-        </>}
+        {controls.map(action => <button type="button" key={action} disabled={busy !== null} aria-busy={busy === action} onClick={() => void apply(action)}>
+          {actionText[action][busy === action ? 1 : 0]}
+        </button>)}
       </div>}
     </section>
     <ResourceState loading={false} error={account.error} />
@@ -239,6 +291,7 @@ export default function LongTerm() {
         { label: '최대 낙폭 (MDD)', value: <Pnl value={ratioPercent(metrics?.max_drawdown)} format={percent} /> },
       ]} />
       <Panel title="일별 자산 및 낙폭">
+        <PeriodReturns equity={data.equity} cumulative={metrics?.return} />
         <EquityDrawdownChart label="장기 모의계좌 일별 자산 및 낙폭"
           points={data.equity.map(mark => ({ time: mark.closed_at ?? mark.date ?? '', equity: finite(mark.total_assets), drawdown: ratioPercent(mark.drawdown) }))}
           fills={data.fills.map(fill => ({ time: fill.closed_at ?? fill.trade_date, label: fill.name, side: fill.side }))} />
@@ -246,7 +299,7 @@ export default function LongTerm() {
       <Positions positions={data.positions} />
       <PendingOrders orders={data.pending} />
       <TradeHistory fills={data.fills} orders={data.orders} />
-      <ReportAudit reports={data.reports} />
+      <ReportAudit reports={data.reports} names={securityNames(data)} />
     </>}
   </div>
 }

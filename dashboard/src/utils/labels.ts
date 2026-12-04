@@ -74,12 +74,14 @@ export function readableLog(value: string, lookup = labelForCode) {
     .replace(/\b(?:BUY|SELL|HOLD|PAPER|LIVE|REPLAY|OBSERVATION|OBSERVED|OBSERVING|SYNTHETIC|READY|UNKNOWN|VALID|INVALID|REJECTED|SKIPPED|CLOSED|V1)\b/g, code => lookup(code))
 }
 
-type ReportIdentity = { report_id: string; as_of?: string | null; signal_date?: string | null; price_session?: string | null }
+type ReportIdentity = {
+  report_id: string; as_of?: string | null; signal_at?: string | null; signal_date?: string | null; price_session?: string | null
+}
 type ReportKind = 'research' | 'swing' | 'performance'
 
 function reportDate(report: ReportIdentity) {
   const idDate = /^R-(\d{4})(\d{2})(\d{2})T/.exec(report.report_id)
-  return compactDate(report.as_of ?? report.signal_date ?? report.price_session ??
+  return compactDate(report.as_of ?? report.signal_at ?? report.signal_date ?? report.price_session ??
     (idDate ? idDate.slice(1, 4).join('-') : undefined))
 }
 
@@ -88,6 +90,7 @@ export function reportName(report: ReportIdentity, kind: ReportKind, peers: read
   const date = reportDate(report)
   if (!date) return name
   const sameDay = peers.some(other => other.report_id !== report.report_id && reportDate(other) === date)
-  const time = sameDay && report.as_of ? kst(report.as_of).split(' ')[1] : undefined
+  const timestamp = report.as_of ?? report.signal_at
+  const time = sameDay && timestamp ? kst(timestamp).split(' ')[1] : undefined
   return date + ' ' + name + (time ? ' (' + time + ')' : '')
 }

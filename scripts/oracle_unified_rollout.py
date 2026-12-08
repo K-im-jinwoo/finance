@@ -2,17 +2,19 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import sys
 
 ROOT=Path(__file__).resolve().parents[1]
-SSH='C:/WINDOWS/System32/OpenSSH/ssh.exe'
-SCP='C:/WINDOWS/System32/OpenSSH/scp.exe'
-HOST='144.24.92.159'
+SSH='C:/WINDOWS/System32/OpenSSH/ssh.exe' if os.name == 'nt' else (shutil.which('ssh') or 'ssh')
+SCP='C:/WINDOWS/System32/OpenSSH/scp.exe' if os.name == 'nt' else (shutil.which('scp') or 'scp')
+HOST=(os.environ.get('ORACLE_SSH_HOST') or '').strip() or '144.24.92.159'
 OPTIONS=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10']
 
 

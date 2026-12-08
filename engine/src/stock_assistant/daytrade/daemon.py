@@ -42,6 +42,7 @@ AUTH_ERRORS = frozenset({
     'SHARED_AUTH_REVOKED_NO_MUTATION', 'AUTH_CACHE_SYMLINK_REFUSED',
     'EXISTING_BOT_TOKEN_REQUIRED', 'EXISTING_HOME_CHANNEL_REQUIRED',
     'TELEGRAM_CHAT_ID_INVALID', 'TELEGRAM_MESSAGE_THREAD_ID_INVALID',
+    'EXISTING_SLACK_BOT_TOKEN_REQUIRED', 'SLACK_CHANNEL_ID_INVALID',
     'APPROVED_TARGET_AMBIGUOUS', 'DAYTRADE_CLIENT_ID_FILE',
     'DAYTRADE_TOKEN_CACHE', 'DAYTRADE_TELEGRAM_PROFILE',
 })
@@ -180,8 +181,8 @@ class DurablePaperSession(LivePaperSession):
         if self.send_fn is not None:
             try:
                 results = notify_new_fills(self.ledger, self.send_fn)
-                if results:
-                    self.delivery_results.extend(results)
+                self.delivery_results.extend(results)
+                self.notification_errors += sum(row['status'] == 'FAILED' for row in results)
             except Exception:
                 self.notification_errors += 1
         # Keep only the ordering watermark; the audited SQLite events are durable.

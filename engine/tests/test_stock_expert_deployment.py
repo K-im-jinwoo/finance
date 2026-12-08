@@ -19,8 +19,9 @@ class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name) / "profiles"
-        self.backups = Path(self.temporary.name) / "backups"
+        temporary_root = Path(self.temporary.name).resolve()
+        self.root = temporary_root / "profiles"
+        self.backups = temporary_root / "backups"
         self.patch_root = patch.object(deployment, "PROFILE_ROOT", self.root)
         self.patch_backup = patch.object(deployment, "BACKUP_ROOT", self.backups)
         self.patch_root.start()

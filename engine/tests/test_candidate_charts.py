@@ -209,7 +209,7 @@ class CandidateChartTests(unittest.TestCase):
         result = charts.candidate_charts(self.report, self.repo, self.root, renderer=Mock())
         text = charts.telegram_attachments(result)
         self.assertEqual(text.count("MEDIA:"), 1)
-        self.assertNotIn("\nMEDIA:/private", text)
+        self.assertEqual(text.splitlines()[-1], f"MEDIA:{result['charts'][0]['path']}")
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "optional Pillow renderer is unavailable")
     def test_png_is_valid_for_flat_prices_zero_volume_and_without_a_korean_font(self):

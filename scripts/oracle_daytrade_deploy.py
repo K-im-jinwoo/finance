@@ -18,6 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def make_bundle(root, output):
     output = Path(output)
+    index = root/'web/dist/index.html'
+    if not index.is_file():
+        raise FileNotFoundError(f'Missing dashboard build: {index}. Run npm run build in dashboard.')
+    source = root/'.runtime/intraday-paper.sqlite3'
+    if not source.is_file():
+        raise FileNotFoundError(f'Missing paper ledger database: {source}')
+    source = source.resolve()
     files = []
     for relative in ('engine/src', 'src', 'web', 'scripts', 'engine/deploy'):
         files.extend(p for p in (root/relative).rglob('*') if p.is_file()
@@ -26,7 +33,6 @@ def make_bundle(root, output):
             and not p.name.startswith('.env'))
     manifest = {}
     snapshot = output.with_suffix('.sqlite3')
-    source = (root/'.runtime/intraday-paper.sqlite3').resolve()
     with closing(sqlite3.connect(source.as_uri()+'?mode=ro', uri=True)) as incoming, closing(sqlite3.connect(snapshot)) as target:
         incoming.backup(target)
     with tarfile.open(output, 'w:gz') as tar:

@@ -30,7 +30,7 @@ class DeploymentTests(unittest.TestCase):
     def test_readonly_spa_capabilities_route_scope_and_legacy_fallback(self):
         from daytrade_dashboard import ReadOnlyHandler
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             assets = root / "web/dist/assets"
             assets.mkdir(parents=True)
             index = assets.parent / "index.html"
@@ -117,7 +117,7 @@ class DeploymentTests(unittest.TestCase):
         from daytrade_dashboard import ReadOnlyHandler
         from stock_assistant.daytrade.daemon import open_or_resume_session
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             session = open_or_resume_session(root/'state', '2026-11-17')
             session.on_session(normal_session_verified=True, at='2026-11-17T09:10:00+09:00')
             path = session.ledger.path
@@ -168,19 +168,50 @@ class DeploymentTests(unittest.TestCase):
 
     def test_release_tar_rejects_traversal_and_symlinks(self):
         for name, kind in (('../escape', tarfile.REGTYPE), ('safe', tarfile.SYMTYPE)):
-            with tempfile.TemporaryDirectory() as root:
-                archive = Path(root)/'invalid.tar'
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                archive = root/'invalid.tar'
                 with tarfile.open(archive, 'w') as tar:
                     info = tarfile.TarInfo(name)
                     info.type = kind
                     tar.addfile(info)
                 with self.assertRaisesRegex(ValueError, 'UNSAFE_RELEASE_MEMBER'):
-                    load_installer().extract(archive, Path(root)/'target')
+                    load_installer().extract(archive, root/'target')
+
+    def test_bundle_identifies_missing_dashboard_index(self):
+        from oracle_daytrade_deploy import make_bundle
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            dist = root/'web/dist'
+            ledger = root/'.runtime/intraday-paper.sqlite3'
+            ledger.parent.mkdir()
+            with closing(sqlite3.connect(ledger)) as conn, conn:
+                conn.execute('CREATE TABLE test (value)')
+            output = root/'release.tar.gz'
+            for dist_exists in (False, True):
+                with self.subTest(dist_exists=dist_exists):
+                    if dist_exists:
+                        dist.mkdir(parents=True)
+                    with self.assertRaisesRegex(FileNotFoundError, r'web[/\\]dist[/\\]index\.html'):
+                        make_bundle(root, output)
+                    self.assertEqual(list(root.glob('release*')), [])
+
+    def test_bundle_identifies_missing_paper_ledger(self):
+        from oracle_daytrade_deploy import make_bundle
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            index = root/'web/dist/index.html'
+            index.parent.mkdir(parents=True)
+            index.write_text('React fixture', encoding='utf-8')
+            output = root/'release.tar.gz'
+            with self.assertRaisesRegex(FileNotFoundError, r'\.runtime[/\\]intraday-paper\.sqlite3'):
+                make_bundle(root, output)
+            self.assertEqual(list(root.glob('release*')), [])
 
     def test_bundle_excludes_runtime_secrets_and_contains_sqlite_backup(self):
         from oracle_daytrade_deploy import make_bundle
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
             for relative in ('engine/src', 'src', 'web', 'scripts', 'engine/deploy', '.runtime'):
                 (root/relative).mkdir(parents=True, exist_ok=True)
             (root/'web/daytrade.html').write_text('dashboard')

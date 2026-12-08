@@ -1,16 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
+$isWindowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+$npmCommand = if ($isWindowsHost) { 'npm.cmd' } else { 'npm' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $previousPythonPath = $env:PYTHONPATH
 Push-Location -LiteralPath $projectRoot
 
 try {
-    & npm.cmd test
+    & $npmCommand test
     if ($LASTEXITCODE -ne 0) {
         throw "Node tests failed with exit code $LASTEXITCODE."
     }
 
-    & npm.cmd run audit:workflows
+    & $npmCommand run audit:workflows
     if ($LASTEXITCODE -ne 0) {
         throw "Workflow audit failed with exit code $LASTEXITCODE."
     }

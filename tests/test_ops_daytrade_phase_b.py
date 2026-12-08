@@ -32,7 +32,7 @@ class OpsDaytradeTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.state = self.root / ".runtime/daytrade"
         env = patch.dict("os.environ", {
             "DAYTRADE_STATE_ROOT": "",

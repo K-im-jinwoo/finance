@@ -181,8 +181,8 @@ class DurablePaperSession(LivePaperSession):
         if self.send_fn is not None:
             try:
                 results = notify_new_fills(self.ledger, self.send_fn)
-                if results:
-                    self.delivery_results.extend(results)
+                self.delivery_results.extend(results)
+                self.notification_errors += sum(row['status'] == 'FAILED' for row in results)
             except Exception:
                 self.notification_errors += 1
         # Keep only the ordering watermark; the audited SQLite events are durable.

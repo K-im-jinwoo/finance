@@ -134,9 +134,10 @@ class SlackSender:
     def __call__(self, text):
         status = None
         try:
+            text = with_channel_header(text, self.bot_channel)
             payload = {
                 'channel': self.channel,
-                'text': with_channel_header(text, self.bot_channel),
+                'text': text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'),
             }
             body = json.dumps(payload).encode('utf-8')
             request = urllib.request.Request(
@@ -174,8 +175,6 @@ def telegram_sender():
     env = dotenv_values(profile/'.env')
     slack_channel = (
         (os.environ.get('DAYTRADE_SLACK_CHANNEL') or '').strip()
-        or (env.get('DAYTRADE_SLACK_CHANNEL') or '').strip()
-        or (os.environ.get('SLACK_DAYTRADE_CHANNEL') or '').strip()
         or (env.get('SLACK_DAYTRADE_CHANNEL') or '').strip()
     )
     if slack_channel:

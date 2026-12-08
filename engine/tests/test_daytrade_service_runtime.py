@@ -149,7 +149,12 @@ class RuntimeTests(unittest.TestCase):
                 return response
 
         token = 'xoxb-' + 'a' * 12
-        for text in ('체결 본문', '[단타]\n체결 본문'):
+        for text, expected in (
+            ('체결 본문', '[단타]\n체결 본문'),
+            ('[단타]\n체결 본문', '[단타]\n체결 본문'),
+            ('<&> <@U123> <https://example.invalid/?a=1&b=2|종목>',
+             '[단타]\n&lt;&amp;&gt; &lt;@U123&gt; &lt;https://example.invalid/?a=1&amp;b=2|종목&gt;'),
+        ):
             with self.subTest(text=text):
                 opener = Opener({'ok': True, 'channel': 'C0CR9TC2V8Q', 'ts': '1733640000.000100'})
                 sender = SlackSender(token, ' C0CR9TC2V8Q ', opener=opener, timeout=3.0)
@@ -160,7 +165,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(req.get_header('Authorization'), 'Bearer ' + token)
                 self.assertEqual(req.get_header('Content-type'), 'application/json; charset=utf-8')
                 self.assertEqual(kwargs['timeout'], 3.0)
-                self.assertEqual(json.loads(req.data), {'channel': 'C0CR9TC2V8Q', 'text': '[단타]\n체결 본문'})
+                self.assertEqual(json.loads(req.data), {'channel': 'C0CR9TC2V8Q', 'text': expected})
 
         bad_cases = (
             ({'ok': False, 'error': 'channel_not_found'}, 200, 200),
@@ -225,7 +230,8 @@ class RuntimeTests(unittest.TestCase):
                 db.execute('CREATE TABLE sessions (source TEXT, chat_id TEXT, thread_id TEXT)')
                 db.execute("INSERT INTO sessions VALUES ('telegram', '123', NULL)")
 
-            settings = {'SLACK_BOT_TOKEN': slack_token, 'SLACK_DAYTRADE_CHANNEL': 'C0CR9TC2V8Q'}
+            settings = {'SLACK_BOT_TOKEN': slack_token, 'SLACK_DAYTRADE_CHANNEL': 'C0CR9TC2V8Q',
+                        'TELEGRAM_HOME_CHANNEL': '123', 'TELEGRAM_BOT_TOKEN': telegram_token}
             fake_dotenv = SimpleNamespace(dotenv_values=lambda _: settings)
             with (patch.dict(sys.modules, {'dotenv': fake_dotenv}),
                   patch.dict(os.environ, {'DAYTRADE_TELEGRAM_PROFILE': directory}, clear=True)):
@@ -266,13 +272,19 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '^EXISTING_SLACK_BOT_TOKEN_REQUIRED$'):
                     telegram_sender()
 
-            fallback_settings = {'TELEGRAM_HOME_CHANNEL': '123', 'TELEGRAM_BOT_TOKEN': telegram_token,
-                                 'SLACK_BOT_TOKEN': slack_token}
-            with (patch.dict(sys.modules, {'dotenv': SimpleNamespace(dotenv_values=lambda _: fallback_settings)}),
-                  patch.dict(os.environ, {'DAYTRADE_TELEGRAM_PROFILE': directory}, clear=True)):
-                sender = telegram_sender()
-                self.assertIsInstance(sender, TelegramSender)
-                self.assertEqual((sender.token, sender.route.chat_id), (telegram_token, '123'))
+            del settings['SLACK_DAYTRADE_CHANNEL']
+            for profile_overrides, process_overrides in (
+                ({}, {}),
+                ({'DAYTRADE_SLACK_CHANNEL': 'C12345ABC'}, {}),
+                ({}, {'SLACK_DAYTRADE_CHANNEL': 'G12345ABC'}),
+            ):
+                with (self.subTest(profile=profile_overrides, process=process_overrides),
+                      patch.dict(settings, profile_overrides),
+                      patch.dict(sys.modules, {'dotenv': fake_dotenv}),
+                      patch.dict(os.environ, {'DAYTRADE_TELEGRAM_PROFILE': directory, **process_overrides}, clear=True)):
+                    sender = telegram_sender()
+                    self.assertIsInstance(sender, TelegramSender)
+                    self.assertEqual((sender.token, sender.route.chat_id), (telegram_token, '123'))
 
     def test_slack_auth_errors_classify_as_auth_in_daemon(self):
         for code in ('EXISTING_SLACK_BOT_TOKEN_REQUIRED', 'SLACK_CHANNEL_ID_INVALID'):

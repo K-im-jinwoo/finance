@@ -103,6 +103,8 @@ class DaemonTests(unittest.TestCase):
         sent = []
         def sender(message):
             sent.append(message)
+            if len(sent) == 1:
+                return {'status': 'FAILED', 'http_status': 429}
             return {'status': 'SENT', 'http_status': 200}
         with tempfile.TemporaryDirectory() as root:
             s = m.open_or_resume_session(root, '2026-11-13', send_fn=sender)
@@ -113,6 +115,8 @@ class DaemonTests(unittest.TestCase):
             fills = s.ledger.connection.execute('SELECT count(*) FROM paper_fills').fetchone()[0]
             self.assertGreater(fills, 0)
             self.assertEqual(len(sent), fills)
+            self.assertEqual(s.notification_errors, 1)
+            self.assertEqual([row['status'] for row in s.delivery_results], ['FAILED'] + ['SENT'] * (fills - 1))
             self.assertEqual({r[0] for r in s.ledger.connection.execute('SELECT side FROM paper_fills')}, {'BUY', 'SELL'})
             bars = {k: len(v.bars) for k,v in s._runner.strategy._states.items()}
             s.close()

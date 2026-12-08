@@ -3,6 +3,7 @@ from contextlib import closing, suppress
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 import urllib.error
@@ -14,6 +15,8 @@ from ..telegram_routing import BotChannel, resolve_telegram_route, telegram_bot_
 
 
 TELEGRAM_TIMEOUT_SECONDS = 5.0
+_SLACK_CHANNEL_RE = re.compile(r'^[CDG][A-Z0-9]+$')
+_SLACK_BOT_TOKEN_RE = re.compile(r'^xoxb-[A-Za-z0-9_-]+$')
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -111,10 +114,77 @@ class TelegramSender:
         return {'status': 'FAILED', 'http_status': status}
 
 
+class SlackSender:
+    def __init__(self, token, channel, *, bot_channel=BotChannel.DAYTRADE, opener=None,
+                 timeout=TELEGRAM_TIMEOUT_SECONDS):
+        if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
+            raise ValueError('SLACK_TIMEOUT_MUST_BE_POSITIVE_AND_FINITE')
+        cleaned_channel = channel.strip() if isinstance(channel, str) else ''
+        if not _SLACK_CHANNEL_RE.fullmatch(cleaned_channel):
+            raise ValueError('SLACK_CHANNEL_ID_INVALID')
+        cleaned_token = token.strip() if isinstance(token, str) else ''
+        if not _SLACK_BOT_TOKEN_RE.fullmatch(cleaned_token):
+            raise ValueError('EXISTING_SLACK_BOT_TOKEN_REQUIRED')
+        self.timeout = timeout
+        self.token = cleaned_token
+        self.channel = cleaned_channel
+        self.bot_channel = BotChannel(bot_channel)
+        self.opener = opener or urllib.request.build_opener(NoRedirect())
+
+    def __call__(self, text):
+        status = None
+        try:
+            payload = {
+                'channel': self.channel,
+                'text': with_channel_header(text, self.bot_channel),
+            }
+            body = json.dumps(payload).encode('utf-8')
+            request = urllib.request.Request(
+                'https://slack.com/api/chat.postMessage',
+                data=body,
+                headers={
+                    'Authorization': 'Bearer ' + self.token,
+                    'Content-Type': 'application/json; charset=utf-8',
+                },
+                method='POST',
+            )
+            with self.opener.open(request, timeout=self.timeout) as response:
+                status = response.status
+                raw = response.read(1_000_001)
+                if status != 200 or len(raw) > 1_000_000:
+                    return {'status': 'FAILED', 'http_status': status}
+                value = json.loads(raw)
+                if (isinstance(value, dict) and value.get('ok') is True
+                        and value.get('channel') == self.channel
+                        and isinstance(value.get('ts'), str) and bool(value['ts'])):
+                    return {'status': 'SENT', 'http_status': 200}
+        except urllib.error.HTTPError as error:
+            code = error.code
+            status = code if isinstance(code, int) and 100 <= code <= 599 else None
+            with suppress(Exception):
+                error.close()
+        except Exception:
+            pass
+        return {'status': 'FAILED', 'http_status': status}
+
+
 def telegram_sender():
     from dotenv import dotenv_values
     profile = Path(os.environ['DAYTRADE_TELEGRAM_PROFILE'])
     env = dotenv_values(profile/'.env')
+    slack_channel = (
+        (os.environ.get('DAYTRADE_SLACK_CHANNEL') or '').strip()
+        or (env.get('DAYTRADE_SLACK_CHANNEL') or '').strip()
+        or (os.environ.get('SLACK_DAYTRADE_CHANNEL') or '').strip()
+        or (env.get('SLACK_DAYTRADE_CHANNEL') or '').strip()
+    )
+    if slack_channel:
+        if not _SLACK_CHANNEL_RE.fullmatch(slack_channel):
+            raise ValueError('SLACK_CHANNEL_ID_INVALID')
+        slack_token = (env.get('SLACK_BOT_TOKEN') or '').strip()
+        if not _SLACK_BOT_TOKEN_RE.fullmatch(slack_token):
+            raise ValueError('EXISTING_SLACK_BOT_TOKEN_REQUIRED')
+        return SlackSender(slack_token, slack_channel, bot_channel=BotChannel.DAYTRADE)
     route_env = {**env, **os.environ, 'TELEGRAM_HOME_CHANNEL': env.get('TELEGRAM_HOME_CHANNEL')}
     dedicated_token = (route_env.get('TELEGRAM_DAYTRADE_BOT_TOKEN') or '').strip()
     token = dedicated_token or (env.get('TELEGRAM_BOT_TOKEN') or '').strip()

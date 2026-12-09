@@ -20,8 +20,103 @@ ROOT = Path(__file__).resolve().parents[1]
 GIT_BASH = Path('C:/Program Files/Git/bin/bash.exe')
 BASH = str(GIT_BASH) if GIT_BASH.is_file() else shutil.which('bash')
 
+DAILY_REPORT = {
+    'contract': SWING_POLICY, 'status': 'READY', 'orders_enabled': False,
+    'report_id': 'SW-' + 'a' * 24, 'price_session': '2026-12-08',
+    'news_checked_count': 3, 'candidates': [],
+}
+WEEKLY_REPORT = {'contract': SWING_POLICY, 'evaluated_at': '2026-12-12T13:30:00+09:00',
+                 'evaluated_reports': 4, 'summary': []}
+SLACK_FIXTURE_TOKEN = 'xoxb-' + 'fixture'
+
+
+def run_delivery(root, mode, profile_env, *, environ=None, report=None, response=None):
+    ledger = root / 'delivery.sqlite3'
+    stdin = Mock(buffer=io.BytesIO(json.dumps(report).encode()))
+    stderr = io.StringIO()
+    opener = Mock()
+    body = io.BytesIO(json.dumps(response).encode())
+    body.status = 200
+    opener.open.return_value = body
+    with (patch.dict(os.environ, environ or {}, clear=True),
+          patch.dict('sys.modules', {'dotenv': Mock(dotenv_values=lambda _: profile_env)}),
+          patch('sys.stdin', stdin), patch('sys.stderr', stderr),
+          patch('urllib.request.build_opener', return_value=opener)):
+        code = main([mode, '--profile', str(root), '--ledger', str(ledger)])
+    return code, stderr.getvalue().strip(), opener.open.call_args_list, ledger
+
 
 class SwingDeliveryTests(unittest.TestCase):
+    def test_daily_and_weekly_use_slack_with_one_swing_header(self):
+        for mode, report, environ, expected_channel, expected_title in (
+            ('daily', DAILY_REPORT, {}, 'C123AB', '중단기 테마·스윙'),
+            ('weekly', WEEKLY_REPORT, {'SWING_SLACK_CHANNEL': ' G456CD '}, 'G456CD', '스윙 주간 성과'),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                code, message, calls, ledger = run_delivery(
+                    Path(directory), mode, {'SLACK_SWING_CHANNEL': 'C123AB', 'SLACK_BOT_TOKEN': SLACK_FIXTURE_TOKEN},
+                    environ=environ, report=report,
+                    response={'ok': True, 'channel': expected_channel, 'ts': '1.01'},
+                )
+                self.assertEqual((code, message), (0, 'STOCK_SWING status=SENT'))
+                call, = calls
+                request = call.args[0]
+                self.assertEqual(request.full_url, 'https://slack.com/api/chat.postMessage')
+                payload = json.loads(request.data)
+                self.assertEqual(payload['channel'], expected_channel)
+                self.assertEqual(payload['text'].splitlines().count('[스윙]'), 1)
+                self.assertTrue(payload['text'].startswith('[스윙]\n' + expected_title))
+                with closing(sqlite3.connect(ledger)) as db:
+                    self.assertEqual(db.execute('SELECT status FROM deliveries').fetchone(), ('SENT',))
+
+    def test_slack_rejection_records_failure_without_telegram_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, message, calls, ledger = run_delivery(
+                Path(directory), 'daily',
+                {'SLACK_SWING_CHANNEL': 'C123AB', 'SLACK_BOT_TOKEN': SLACK_FIXTURE_TOKEN,
+                 'TELEGRAM_HOME_CHANNEL': '-100123', 'TELEGRAM_SWING_CHAT_ID': '123456789',
+                 'TELEGRAM_SWING_BOT_TOKEN': '10002:' + 'b' * 24},
+                report=DAILY_REPORT, response={'ok': False, 'error': 'not_in_channel'},
+            )
+            self.assertEqual((code, message), (1, 'STOCK_SWING status=FAILED'))
+            call, = calls
+            self.assertEqual(call.args[0].full_url, 'https://slack.com/api/chat.postMessage')
+            with closing(sqlite3.connect(ledger)) as db:
+                self.assertEqual(db.execute('SELECT status, http_status FROM deliveries').fetchone(), ('FAILED', 200))
+
+    def test_slack_check_validates_channel_and_token_without_sending(self):
+        for channel, token, reason in (
+            ('C123AB', SLACK_FIXTURE_TOKEN, ''),
+            ('#swing', SLACK_FIXTURE_TOKEN, 'SLACK_CHANNEL_ID_INVALID'),
+            ('C123AB', '', 'EXISTING_SLACK_BOT_TOKEN_REQUIRED'),
+            ('C123AB', 'malformed-token', 'EXISTING_SLACK_BOT_TOKEN_REQUIRED'),
+        ):
+            with self.subTest(channel=channel, expected=reason), tempfile.TemporaryDirectory() as directory:
+                code, message, calls, ledger = run_delivery(
+                    Path(directory), 'check', {'SLACK_SWING_CHANNEL': channel, 'SLACK_BOT_TOKEN': token},
+                )
+                expected = (1, f'STOCK_SWING status=DELIVERY_UNAVAILABLE reason={reason}') if reason else (0, '')
+                self.assertEqual((code, message), expected)
+                self.assertEqual(calls, [])
+                self.assertFalse(ledger.exists())
+
+    def test_missing_swing_slack_channel_uses_existing_telegram_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, message, calls, _ = run_delivery(
+                Path(directory), 'daily',
+                {'SLACK_BOT_TOKEN': SLACK_FIXTURE_TOKEN, 'TELEGRAM_HOME_CHANNEL': '-100123',
+                 'TELEGRAM_SWING_CHAT_ID': '123456789', 'TELEGRAM_SWING_MESSAGE_THREAD_ID': '42',
+                 'TELEGRAM_SWING_BOT_TOKEN': '10002:' + 'b' * 24},
+                report=DAILY_REPORT, response={'ok': True, 'result': {'message_id': 1, 'chat': {'id': 123456789}}},
+            )
+            self.assertEqual((code, message), (0, 'STOCK_SWING status=SENT'))
+            call, = calls
+            request = call.args[0]
+            self.assertEqual(request.host, 'api.telegram.org')
+            payload = json.loads(request.data)
+            self.assertEqual((payload['chat_id'], payload['message_thread_id']), ('123456789', 42))
+            self.assertTrue(payload['text'].startswith('[스윙]\n중단기 테마·스윙\n'))
+
     def test_daily_skips_holiday_but_other_nonready_reports_fail(self):
         env = {'TELEGRAM_HOME_CHANNEL': '-100123', 'TELEGRAM_SWING_CHAT_ID': '123456789',
                'TELEGRAM_SWING_BOT_TOKEN': '10002:' + 'b' * 24}
@@ -123,12 +218,13 @@ printf 'swing:%s\\n' "$4" >> "$SWING_TEST_LOG"
                    'STOCK_SCHEDULE_ENV_FILE': config.as_posix(), 'STOCK_CANDIDATE_ENV_FILE': config.as_posix(),
                    'STOCK_SWING_PYTHON': sender.as_posix(), 'SWING_TEST_LOG': log.as_posix(),
                    'SWING_TEST_PYTHON': Path(sys.executable).as_posix()}
-            for args in (('daily', '--once'), ('weekly',)):
+            for args in (('check',), ('daily', '--once'), ('weekly',)):
                 result = subprocess.run([BASH, (ROOT / 'deploy/jobs/stock-swing.sh').as_posix(), *args],
                                         env=env, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, '')
             self.assertEqual(log.read_text(encoding='utf-8').splitlines(), [
+                'swing:check',
                 'swing:check', 'refresh-daily', 'refresh-swing', 'swing:daily', '{"daily":true}',
                 'swing:check', 'evaluate-swing', 'swing:weekly', '{"weekly":true}',
             ])

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .backtest import SWING_POLICY
-from .daytrade.service_runtime import TelegramSender
+from .daytrade.service_runtime import SlackSender, TelegramSender
 from .swing_theme import KST
 from .telegram_routing import BotChannel, resolve_telegram_route, telegram_bot_id, with_channel_header
 
@@ -142,11 +142,24 @@ def main(argv=None):
     parser.add_argument('--ledger', type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        env = {**dotenv_values(args.profile / '.env'), **os.environ}
-        swing_route(env)
-        token = (env.get('TELEGRAM_SWING_BOT_TOKEN') or '').strip() or (env.get('TELEGRAM_BOT_TOKEN') or '').strip()
-        if telegram_bot_id(token) is None:
-            raise ValueError('SWING_TELEGRAM_TOKEN_REQUIRED')
+        profile_env = dotenv_values(args.profile / '.env')
+        env = {**profile_env, **os.environ}
+        slack_channel = (
+            (os.environ.get('SWING_SLACK_CHANNEL') or '').strip()
+            or (profile_env.get('SLACK_SWING_CHANNEL') or '').strip()
+        )
+        sender = None
+        if slack_channel:
+            try:
+                sender = SlackSender(env.get('SLACK_BOT_TOKEN'), slack_channel, bot_channel=BotChannel.SWING)
+            except ValueError as error:
+                print(f'STOCK_SWING status=DELIVERY_UNAVAILABLE reason={error}', file=sys.stderr)
+                return 1
+        else:
+            swing_route(env)
+            token = (env.get('TELEGRAM_SWING_BOT_TOKEN') or '').strip() or (env.get('TELEGRAM_BOT_TOKEN') or '').strip()
+            if telegram_bot_id(token) is None:
+                raise ValueError('SWING_TELEGRAM_TOKEN_REQUIRED')
         if args.mode == 'check':
             return 0
         raw = sys.stdin.buffer.read(100_001)
@@ -173,7 +186,8 @@ def main(argv=None):
         else:
             week = datetime.fromisoformat(report['evaluated_at']).astimezone(KST).isocalendar()
             key, text = f'weekly:{week.year}-{week.week:02}', render_weekly(report)
-        sender = TelegramSender(token, bot_channel=BotChannel.SWING, env=env)
+        if sender is None:
+            sender = TelegramSender(token, bot_channel=BotChannel.SWING, env=env)
         status = deliver_once(args.ledger, key, text, sender)
         print(f'STOCK_SWING status={status}', file=sys.stderr)
         return 1 if status == 'FAILED' else 0

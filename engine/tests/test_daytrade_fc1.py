@@ -161,8 +161,8 @@ class FC1PaperTests(unittest.TestCase):
                     self.assertEqual(list(resumed._runner.pending(code=CODE, side="SELL")), [replacement])
 
     def test_committed_partial_fills_complete_only_at_target_and_reset_after_flat(self):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.open_session(root)._runner
+        with tempfile.TemporaryDirectory() as root, self.open_session(root) as session:
+            runner = session._runner
             buy(runner)
             orderbook(runner, 3, 10600)
             runner.evaluate(seconds_after(3))

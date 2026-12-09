@@ -117,9 +117,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(longterm_cron_target({'TELEGRAM_LONGTERM_CHAT_ID': '-100123'}), 'telegram:-100123')
         self.assertEqual(longterm_cron_target({'TELEGRAM_HOME_CHANNEL': '-100456',
                                               'TELEGRAM_LONGTERM_MESSAGE_THREAD_ID': '42'}), 'telegram:-100456:42')
+        self.assertEqual(longterm_cron_target({'SLACK_LONGTERM_CHANNEL': ' ', 'TELEGRAM_LONGTERM_CHAT_ID': '-100123'}),
+                         'telegram:-100123')
         with self.assertRaisesRegex(ValueError, '^TELEGRAM_MESSAGE_THREAD_ID_INVALID$'):
             longterm_cron_target({'TELEGRAM_LONGTERM_CHAT_ID': '-100123',
                                   'TELEGRAM_LONGTERM_MESSAGE_THREAD_ID': '42,telegram:456'})
+
+    def test_longterm_cron_target_prefers_explicit_slack_channel(self):
+        from stock_assistant.telegram_routing import longterm_cron_target
+        self.assertEqual(longterm_cron_target({'SLACK_LONGTERM_CHANNEL': ' C123AB ',
+                                              'TELEGRAM_LONGTERM_CHAT_ID': '-100123'}), 'slack:C123AB')
+        with self.assertRaisesRegex(ValueError, '^SLACK_CHANNEL_ID_INVALID$'):
+            longterm_cron_target({'SLACK_LONGTERM_CHANNEL': '#longterm', 'TELEGRAM_LONGTERM_CHAT_ID': '-100123'})
 
     def test_sticky_subscription_pool_caps_eight_and_preserves_held_names(self):
         import random

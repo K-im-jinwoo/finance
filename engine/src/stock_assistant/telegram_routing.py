@@ -60,6 +60,14 @@ def resolve_telegram_route(bot_channel, env, *, default_chat_id=None):
 
 def longterm_cron_target(env):
     """Keep Hermes responsible for sending and handling MEDIA attachments."""
+    slack_channel = (env.get('SLACK_LONGTERM_CHANNEL') or '').strip()
+    if slack_channel:
+        # The transport imports this module for bot channels and Telegram routing.
+        from .daytrade.service_runtime import _SLACK_CHANNEL_RE
+
+        if not _SLACK_CHANNEL_RE.fullmatch(slack_channel):
+            raise ValueError('SLACK_CHANNEL_ID_INVALID')
+        return f'slack:{slack_channel}'
     if not any(_channel_overrides(BotChannel.LONGTERM, env)):
         return 'telegram'
     route = resolve_telegram_route(BotChannel.LONGTERM, env)

@@ -3,8 +3,8 @@ set -eu
 
 mode=${1:-}
 case "$mode" in
-  daily|weekly|daily-refresh|refresh-swing) ;;
-  *) echo 'usage: stock-swing.sh daily [--once] | weekly' >&2; exit 2 ;;
+  check|daily|weekly|daily-refresh|refresh-swing) ;;
+  *) echo 'usage: stock-swing.sh check | daily [--once] | weekly' >&2; exit 2 ;;
 esac
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -53,6 +53,9 @@ if [ "$mode" = refresh-swing ]; then
 fi
 
 deliver check
+if [ "$mode" = check ]; then
+  exit 0
+fi
 if [ "$mode" = daily ]; then
   shift
   report=$(PYTHONPATH="$project_root/src" "$python" -B -m stock_assistant.swing_job "$script_dir/stock-swing.sh" "$@")

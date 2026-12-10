@@ -284,7 +284,7 @@ def deploy(stamp):
                 if job.get('name') in {'stock-morning-kst','stock-evening-kst','stock-weekly-kst'}:
                     job['no_agent']=True
                     job.update(bot_channel='LONGTERM', deliver=longterm_target, wrap_response=False)
-                    job['prompt']='스크립트가 출력한 UNIFIED_RESEARCH_V1 보고서만 그대로 Telegram에 한 번 전달하라. 보고서 ID·기준시각, 한 개의 최대 5종목 목록, 재무 F·뉴스 N·위험 R·총점 S와 action_decision을 보존하라. BUY_RECOMMENDATION은 매수 추천 (다음 거래일 조건부), WATCH는 관찰, VERIFY_PENDING은 확인 대기, EXCLUDED는 제외로 표시한다. 모든 종목을 매수 보류로 바꾸지 않는다. 추가 기사 후보·전문가 호출·새 수집·새 점수 계산·주문·모의계좌·WIKI 쓰기는 하지 않는다. 검색 범위와 미완료 자료를 보존하라.'
+                    job['prompt']='스크립트가 출력한 UNIFIED_RESEARCH_V1 보고서만 그대로 설정된 Slack 채널에 한 번 전달하라. 보고서 ID·기준시각, 한 개의 최대 5종목 목록, 재무 F·뉴스 N·위험 R·총점 S와 action_decision을 보존하라. BUY_RECOMMENDATION은 매수 추천 (다음 거래일 조건부), WATCH는 관찰, VERIFY_PENDING은 확인 대기, EXCLUDED는 제외로 표시한다. 모든 종목을 매수 보류로 바꾸지 않는다. 추가 기사 후보·전문가 호출·새 수집·새 점수 계산·주문·모의계좌·WIKI 쓰기는 하지 않는다. 검색 범위와 미완료 자료를 보존하라.'
                 if job.get('name')=='stock-intraday-alerts-kst':job['enabled']=False
             atomic(cron,json.dumps(data,ensure_ascii=False,indent=2).encode())
         fresh=inspect(CONTAINER)

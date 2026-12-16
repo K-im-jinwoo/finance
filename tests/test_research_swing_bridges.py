@@ -275,6 +275,8 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         self.assertEqual(summary["mode"], "OBSERVED")
         report = get_swing_report(self.root, SW)["report"]
         self.assertEqual(report["mode"], "OBSERVED")
+        self.assertNotIn("tracks", report)
+        self.assertNotIn("market_breadth", report)
         candidates = report["candidates"]
         self.assertEqual(candidates[0]["news_evidence"][0]["excerpt"], "saved excerpt")
         self.assertEqual(candidates[0]["news_evidence"][0]["category"], "CONTRACT")
@@ -282,6 +284,77 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         self.assertEqual(candidates[1]["hermes_duration"], "ONE_OFF")
         self.assertEqual(candidates[1]["hermes_evidence_index"], 0)
         self.assertNotIn("private-credential", json.dumps(candidates))
+
+    def test_dual_track_report_filters_nested_fields(self):
+        _, research = self.seed()
+        breadth = {"above_sma20": 7, "total": 10, "ratio_pct": 70.0, "regime": "STRONG"}
+        fields = {
+            "symbol": SYMBOL, "strategy_track": "FLOW", "strategy_label": "지속 수급 초입",
+            "flow_3d_multiple": "2.4", "return_20d": "0.12", "sma60": "95",
+        }
+        candidate = fields | {
+            "strategy_tracks": ["FLOW", 1, {"secret": "private"}, "LEADER"],
+            "secret": "private", "name": ["private"],
+            "news_evidence": [{"title": "news", "url": "file:///private"}],
+        }
+        research.publish_swing_report(SESSION, {
+            "report_id": SW, "contract": SWING_POLICY, "policy_version": SWING_POLICY,
+            "as_of": AS_OF.isoformat(), "price_session": SESSION.isoformat(),
+            "market_breadth": breadth | {"secret": "private"}, "candidates": [candidate],
+            "tracks": [
+                {"id": "FLOW", "label": "수급", "description": "설명", "secret": "private",
+                 "candidates": [candidate, "private"]},
+                {"id": "LEADER", "description": {"secret": "private"}, "candidates": []},
+                "private",
+            ],
+        }, observed_at=AS_OF)
+        report = get_swing_report(self.root, SW)["report"]
+        self.assertEqual(report["market_breadth"], breadth)
+        row = report["candidates"][0]
+        self.assertEqual({key: row[key] for key in fields}, fields)
+        self.assertEqual(row["strategy_tracks"], ["FLOW", "LEADER"])
+        self.assertEqual(report["tracks"], [
+            {"id": "FLOW", "label": "수급", "description": "설명", "candidates": [row]},
+            {"id": "LEADER", "candidates": []},
+        ])
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_swing_curve_includes_entry_and_rolling_average_across_horizons(self):
+        stock, _ = self.seed()
+        bars = [replace(bar, source="KRX_OPEN_API") for bar in self.bars(22)]
+        bars[-1] = replace(bars[-1], close=Decimal(90), low=Decimal(89))
+        stock.save_bars(bars)
+        record = replace(self.record(SW, 3, PerformanceStatus.PENDING_HORIZON),
+                         entry_date=bars[19].trade_date.isoformat(), entry_price=Decimal(100),
+                         round_trip_cost_bps=Decimal(30), strategy="SWING_FLOW_V1")
+        stock.save_performance_records([
+            record, replace(record, trading_days=5, strategy="SWING_LEADER_V1"),
+            replace(record, trading_days=10, strategy="SWING_DUAL_V1", entry_date=bars[20].trade_date.isoformat()),
+            replace(record, report_id=UR, ruleset_version=SWING_POLICY, strategy="SWING_THEME_V1"),
+            replace(record, report_id=REGULAR, strategy="OTHER"),
+            replace(record, report_id=UR, trading_days=5, ruleset_version=SWING_POLICY,
+                    status=PerformanceStatus.UNTRADABLE_ENTRY),
+        ])
+        rows = {(row["report_id"], row["trading_days"]): row for row in get_performance(self.root)["records"]}
+        expected = [
+            {"trade_date": bar.trade_date.isoformat(), "close": str(bar.close), "gross_return": gross,
+             "net_return": net, "sma20": sma, "above_sma20": above}
+            for bar, gross, net, sma, above in (
+                (bars[19], "0.190000", "0.186430", "109.5", True),
+                (bars[20], "0.200000", "0.196400", "110.5", True),
+                (bars[21], "-0.100000", "-0.102700", "109.95", False),
+            )
+        ]
+        for key in ((SW, 3), (SW, 5), (UR, 3)):
+            self.assertEqual(rows[key]["daily_curve"], expected)
+        self.assertEqual(rows[SW, 10]["daily_curve"], expected[1:])
+        self.assertEqual(rows[UR, 5]["daily_curve"], [])
+        self.assertEqual(rows[REGULAR, 3]["daily_curve"], [])
+        self.assertEqual(rows[SW, 3]["strategy_label"], "지속 수급 초입")
+        self.assertEqual(rows[SW, 5]["strategy_label"], "강세 주도주")
+        self.assertEqual(rows[SW, 10]["strategy_label"], "지속 수급 초입 · 강세 주도주")
+        self.assertEqual(rows[UR, 3]["strategy_label"], "기존 스윙")
+        self.assertEqual(rows[REGULAR, 3]["strategy_label"], "OTHER")
 
     def test_performance_uses_saved_records_and_native_complete_only_summary(self):
         stock, _ = self.seed()
@@ -340,12 +413,18 @@ class ResearchSwingBridgeTests(unittest.TestCase):
             "current_gross_return": "0.030000", "current_net_return": "0.026910", "elapsed_trading_days": 2,
         })
         pending = records[SW, SYMBOL, 3]
+        self.assertEqual(pending["daily_curve"], [])
+        self.assertEqual([point["close"] for point in current["daily_curve"]], ["100", "103"])
+        for point in current["daily_curve"]:
+            self.assertIsNone(point["sma20"])
+            self.assertIsNone(point["above_sma20"])
         self.assertEqual(pending["latest_close"], "103")
         for key in ("current_gross_return", "current_net_return", "elapsed_trading_days"):
             self.assertIsNone(pending[key])
         self.assertEqual(records[SW, SYMBOL, 10]["elapsed_trading_days"], 0)
         self.assertIsNone(records[UR, SYMBOL, 5]["elapsed_trading_days"])
         fixture = records[SW, "035420", 5]
+        self.assertEqual([point["close"] for point in fixture["daily_curve"]], ["101", "103"])
         self.assertEqual(fixture["latest_close_date"], later.trade_date.isoformat())
         self.assertEqual(fixture["current_net_return"], fixture["current_gross_return"])
         self.assertEqual(fixture["elapsed_trading_days"], 2)
@@ -358,7 +437,7 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         result = get_performance(self.root, SW)
         self.assertEqual(result["records"], [to_json_value(record) | dict.fromkeys((
             "name", "latest_close", "latest_close_date", "current_gross_return", "current_net_return", "elapsed_trading_days",
-        ))])
+        )) | {"strategy_label": "TEST_SETUP", "daily_curve": []}])
 
     def test_legacy_source_report_is_read_without_unified_database_and_returns_safe_candidate_fields(self):
         stock = StockRepository(self.stock_path)

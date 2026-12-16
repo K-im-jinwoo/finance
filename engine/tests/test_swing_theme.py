@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from stock_assistant.models import Evidence, OHLCV
+from stock_assistant.models import AssetType, CompanyKind, Evidence, Market, OHLCV, Security
 from stock_assistant.news_research import ReviewedEvent
 from stock_assistant.providers.http import JsonResponse
 from stock_assistant.providers.krx import KrxClient
@@ -15,13 +15,19 @@ from stock_assistant.providers.news import NewsArticle, NewsPage
 from stock_assistant.providers.toss import TossMarketDataClient
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
-from stock_assistant.swing_market import managed_equity_codes, swing_price_signal
+from stock_assistant.swing_market import (
+    DUAL_STRATEGY, FLOW_TRACK, LEADER_TRACK, compute_market_breadth, managed_equity_codes,
+    rank_swing_tracks, swing_price_signal,
+)
 from stock_assistant.swing_theme import SWING_POLICY, refresh_swing, swing_catalysts, swing_report_id
-from tests.test_screening import samsung
 
 
 NOW = datetime(2026, 9, 21, 10, tzinfo=timezone.utc)
 DAYS = tuple(NOW.date() - timedelta(days=n) for n in range(20, -1, -1))
+
+
+def samsung():
+    return Security('005930', '삼성전자', Market.KOSPI, AssetType.COMMON, CompanyKind.GENERAL, date(1975, 6, 11))
 
 
 def bars(symbol, days=DAYS, *, close=125, at=NOW):
@@ -43,6 +49,67 @@ class SwingThemeTests(unittest.TestCase):
         self.assertIsNone(swing_price_signal(bars('005930', close=126), values))
         self.assertIsNone(swing_price_signal(bars('005930', close=100), values))
         self.assertIsNone(swing_price_signal(bars('005930'), values[:-1] + [values[-1] - 1]))
+
+    def test_breadth_uses_exact_krx_window_and_includes_45_percent(self):
+        rows = [replace(samsung(), symbol=str(100000+i), market=Market.KOSDAQ if i % 2 else Market.KOSPI)
+                for i in range(23)]
+        rows[-1] = replace(rows[-1], asset_type=AssetType.PREFERRED)
+        self.repo.save_securities(rows)
+        for i, sec in enumerate(rows):
+            history = bars(sec.symbol, close=100 if 9 <= i < 20 else 120)
+            if i == 20:
+                del history[-10]
+            if i == 21:
+                history[-2] = replace(history[-2], source='TEST')
+            self.repo.save_bars(history)
+        self.assertEqual(compute_market_breadth(self.repo, sessions=DAYS, as_of=NOW),
+                         {'above_sma20': 9, 'total': 20, 'ratio_pct': Decimal(45), 'regime': 'STRONG'})
+        self.assertEqual(compute_market_breadth(self.repo, sessions=DAYS[:-1], as_of=NOW)['regime'], 'WEAK')
+
+    def test_flow_nonoverlapping_window_and_turnover_sort(self):
+        rows = [replace(samsung(), symbol=str(100000+i)) for i in range(5)]
+        days = tuple(NOW.date() - timedelta(days=n) for n in range(22, -1, -1))
+        self.repo.save_securities(rows)
+        self.repo.save_bars([bar for row in rows for bar in bars(row.symbol, days, close=120)])
+        krx = Mock()
+        def values(market, day):
+            today = [5_400_000_000, 5_399_999_999, 6_000_000_000, 5_400_000_000, 4_999_999_999]
+            base = [3_000_000_000, 3_000_000_000, 3_000_000_000, 2_000_000_000, 1_000_000_000]
+            return {row.symbol: {'turnover': str((today if day in days[-3:] else base)[i]),
+                                 'market_cap': '50000000000'} for i, row in enumerate(rows)}
+        krx.equity_values.side_effect = values
+        for size in (21, 22, 23):
+            ranked = rank_swing_tracks(self.repo, self.store, krx, sessions=days[-size:],
+                                       clock=lambda: NOW, sleeper=lambda _: None)
+            self.assertEqual([sec for sec, _ in ranked[FLOW_TRACK]], [rows[2], rows[3], rows[0]])
+            signal = ranked[FLOW_TRACK][-1][1]
+            self.assertEqual(signal['flow_3d_multiple'], Decimal('1.8'))
+            self.assertEqual(signal['return_5d'], Decimal('0.20'))
+            self.assertEqual(ranked[LEADER_TRACK], [])
+        self.assertEqual(krx.equity_values.call_count, 23)
+
+    def test_leader_percentile_before_liquidity_and_trend_filters(self):
+        days = tuple(NOW.date() - timedelta(days=n) for n in range(64, -1, -1))
+        rows = [replace(samsung(), symbol=str(100000+i)) for i in range(30)]
+        self.repo.save_securities(rows)
+        for i, row in enumerate(rows):
+            history = bars(row.symbol, days, close=138 if i == 3 else 140-i)
+            if i == 1:
+                history[-1] = replace(history[-1], open=history[-1].close)
+            self.repo.save_bars(history)
+        krx = Mock()
+        krx.equity_values.return_value = {
+            row.symbol: {'turnover': str(5_000_000_000+i-1), 'market_cap': '50000000000'}
+            for i, row in enumerate(rows)}
+        for size in (59, 60, 65):
+            ranked = rank_swing_tracks(self.repo, self.store, krx, sessions=days[-size:],
+                                       clock=lambda: NOW, sleeper=lambda _: None)
+            self.assertEqual([s for s, _ in ranked[LEADER_TRACK]], [rows[3], rows[2]] if size >= 60 else [])
+        signal = ranked[LEADER_TRACK][0][1]
+        self.assertEqual(signal['return_20d'], Decimal('0.38'))
+        self.assertGreater(signal['sma20'], signal['sma60'])
+        self.assertEqual(signal['strategy_track'], LEADER_TRACK)
+        self.assertEqual(krx.equity_values.call_count, 23)
 
     def premarket_fixture(self, *, regular=True):
         now = datetime(2026, 9, 22, 23, 35, tzinfo=timezone.utc)
@@ -79,6 +146,14 @@ class SwingThemeTests(unittest.TestCase):
             'contract': SWING_POLICY, 'status': 'SKIPPED', 'reason': 'SWING_NON_TRADING_DAY',
             'orders_enabled': False, 'candidates': [],
         })
+        self.assertFalse(krx.mock_calls or news.mock_calls or management.mock_calls)
+
+    def test_short_history_stays_pending_without_requests(self):
+        now, session, refresh, krx, news, management = self.premarket_fixture()
+        self.repo.save_bars(bars('005930', DAYS[-19:] + (session,), at=now))
+        self.repo.save_daily_check({'status': 'READY', 'target_date': session.isoformat(),
+                                    'checked_at': now.isoformat()})
+        self.assertEqual(refresh()['reason'], 'SWING_KRX_HISTORY_INCOMPLETE')
         self.assertFalse(krx.mock_calls or news.mock_calls or management.mock_calls)
 
     def test_premarket_requires_latest_ready_check_for_the_exact_session(self):
@@ -130,10 +205,32 @@ class SwingThemeTests(unittest.TestCase):
                          {'THEME', 'CONTRACT', 'POLICY'})
         self.assertNotIn('부각', ' '.join(item['title'] for item in swing_catalysts(security, items, as_of=NOW)))
 
+    def test_theme_beneficiaries_and_issuer_risk_veto(self):
+        sec = replace(samsung(), name='지니언스')
+        def article(title):
+            return NewsArticle(title, 'https://example.test/' + title, NOW, NOW)
+        positive = article('해킹 공포 커지자 보안주 들썩… 지니언스 강세')
+        short = replace(sec, name='안랩')
+        theme = article('해킹 공포 커지자 보안주 들썩… 안랩 강세')
+        self.assertEqual(swing_catalysts(short, [theme], as_of=NOW)[0]['category'], 'THEME')
+        self.assertEqual(swing_catalysts(short, [theme, article('안랩 고객 자료 유출')], as_of=NOW), [])
+        self.assertEqual(swing_catalysts(short, [theme, article('안랩 거래 정지')], as_of=NOW), [])
+        self.assertEqual(swing_catalysts(short, [article('보안주 강세… 안랩테크 주목')], as_of=NOW), [])
+        for title in (positive.title, '타사 사이버공격 피해로 지니언스 수혜', '지니언스 보안 수요 증가',
+                      '지니언스 자금 유입', '지니언스 업종 동반 상승', '지니언스 성장 기대감'):
+            with self.subTest(title=title):
+                self.assertEqual(swing_catalysts(sec, [article(title)], as_of=NOW)[0]['category'], 'THEME')
+        for risk in ('해킹 피해', '고객 개인정보 유출', '침해사고', '사이버 공격 당해', '횡령', '배임',
+                     '유상증자', '감자', '거래정지', '상장폐지', '감사의견 거절', '소송', '리콜',
+                     '루머', '부인', '계약 취소', '해지', '오보', '사실무근'):
+            with self.subTest(risk=risk):
+                negative = article(f'지니언스 {risk}… 보안주 강세')
+                self.assertEqual(swing_catalysts(sec, [positive, negative], as_of=NOW), [])
+
     def test_refresh_filters_before_news_and_saves_one_session_report(self):
         rows = [replace(samsung(), symbol=f'{100000+i}', name=f'예시기업{i}') for i in range(16)]
         self.repo.save_securities(rows)
-        self.repo.save_bars([bar for row in rows for bar in bars(row.symbol)])
+        self.repo.save_bars([bar for row in rows for bar in bars(row.symbol, close=120)])
         self.repo.save_daily_check({'status':'READY', 'target_date':DAYS[-1].isoformat(), 'checked_at':NOW.isoformat()})
         symbol = rows[4].symbol
         event = ReviewedEvent(symbol, 'dart-risk-fixture', 'MANAGEMENT', 'NEGATIVE', 'ACTIVE', 'HIGH', True, True,
@@ -143,7 +240,7 @@ class SwingThemeTests(unittest.TestCase):
         self.store.put('reviewed_event', symbol, event, observed_at=NOW)
         krx = Mock()
         krx.equity_values.side_effect = lambda market, day: {
-            row.symbol: {'turnover': '3000000000' if day == DAYS[-1] else '1200000000',
+            row.symbol: {'turnover': '5000000000' if day == DAYS[-1] else '1200000000',
                          'market_cap': '49999999999' if index == 1 else '50000000000'}
             for index, row in enumerate(rows) if market == row.market.value}
         market = Mock()
@@ -164,12 +261,75 @@ class SwingThemeTests(unittest.TestCase):
         self.assertEqual(report['contract'], SWING_POLICY)
         self.assertEqual(report['report_id'], swing_report_id(DAYS[-1]))
         self.assertEqual([r['symbol'] for r in report['candidates']], [r.symbol for r in rows[5:8]])
+        self.assertEqual([len(t['candidates']) for t in report['tracks']], [3, 0])
+        self.assertEqual(report['candidates'][0]['price']['strategy'], FLOW_TRACK)
+        self.assertIsNone(report['candidates'][0]['sma60'])
         news.archive_batch.assert_called_once_with(11)
         self.assertEqual(news.archive_page.call_count, 11)
         again = refresh_swing(self.repo, self.store, krx_client=krx, market_client=market, news_client=news,
                               management_list=lambda: set(), clock=lambda:NOW, sleeper=lambda _:None)
         self.assertEqual(again, report)
         self.assertEqual(news.archive_page.call_count, 11)
+
+    def _refresh_both(self, *, overlap):
+        days = tuple(NOW.date() - timedelta(days=n) for n in range(65, -1, -1))
+        count = 3 if overlap else 15
+        rows = [replace(samsung(), symbol=str(100000+i), name=f'예시기업{i}') for i in range(count * 10)]
+        self.repo.save_securities(rows)
+        def close(i):
+            if i < count:
+                return 120 if overlap and i == 0 else 125
+            return 115 if i < count * 2 else 100
+        self.repo.save_bars([bar for i, row in enumerate(rows) for bar in bars(row.symbol, days, close=close(i))])
+        self.repo.save_daily_check({'status': 'READY', 'target_date': days[-1].isoformat(),
+                                    'checked_at': NOW.isoformat()})
+        krx, market, news = Mock(), Mock(), Mock()
+        krx.equity_values.side_effect = lambda market, day: {
+            row.symbol: {'turnover': '6000000000' if day in days[-3:] else '2000000000',
+                         'market_cap': '50000000000'} for row in rows}
+        market.calendar.return_value = {
+            'today': {'date': days[-1].isoformat(),
+                      'integrated': {'regularMarket': {'endTime': f'{days[-1]}T15:30:00+09:00'}}},
+            'previousBusinessDay': {'date': days[-2].isoformat(), 'integrated': {'regularMarket': True}}}
+        market.stock_reference.side_effect = lambda codes: {
+            code: {'status': 'ACTIVE', 'market': 'KOSPI',
+                   'koreanMarketDetail': {'krxTradingSuspended': False, 'liquidationTrading': False}}
+            for code in codes}
+        market.stock_warnings.return_value = set()
+        news.archive_page.side_effect = lambda query, start: NewsPage((
+            NewsArticle(f'{query} 자금 유입', f'https://news.example/{query}', NOW, NOW),), 1, 1, 1, NOW)
+        report = refresh_swing(self.repo, self.store, krx_client=krx, market_client=market, news_client=news,
+                               management_list=set, clock=lambda: NOW, sleeper=lambda _: None)
+        return report, market, news
+
+    def test_overlapping_tracks_reuse_market_and_news_and_publish_one_candidate(self):
+        report, market, news = self._refresh_both(overlap=True)
+        self.assertFalse(report['orders_enabled'])
+        self.assertEqual(report['market_breadth']['regime'], 'WEAK')
+        self.assertEqual([len(track['candidates']) for track in report['tracks']], [3, 3])
+        self.assertEqual(len(report['candidates']), 5)
+        common = report['candidates'][0]
+        self.assertEqual(common['strategy_tracks'], [FLOW_TRACK, LEADER_TRACK])
+        self.assertEqual(common['strategy_label'], '지속 수급 초입 · 강세 주도주')
+        self.assertEqual(common['price']['strategy'], DUAL_STRATEGY)
+        for track in report['tracks']:
+            self.assertIn(common, track['candidates'])
+        refs = [s for call in market.stock_reference.call_args_list for s in call.args[0]]
+        self.assertEqual(len(refs), len(set(refs)))
+        self.assertEqual(market.stock_warnings.call_count, 6)
+        news.archive_batch.assert_called_once_with(6)
+        self.assertEqual(news.archive_page.call_count, 6)
+
+    def test_two_full_shortlists_share_the_news_budget_in_rank_order(self):
+        report, market, news = self._refresh_both(overlap=False)
+        self.assertEqual(market.stock_warnings.call_count, 30)
+        news.archive_batch.assert_called_once_with(25)
+        self.assertEqual(report['news_checked_count'], 25)
+        self.assertEqual(report['news_unchecked_count'], 5)
+        self.assertEqual([call.kwargs['query'] for call in news.archive_page.call_args_list[:4]],
+                         ['예시기업15', '예시기업0', '예시기업16', '예시기업1'])
+        self.assertEqual([row['symbol'] for row in report['candidates']],
+                         ['100015', '100016', '100017', '100000', '100001', '100002'])
 
     def test_weekly_swing_uses_only_3_5_10_and_does_not_skip_missing_entry(self):
         report_id = swing_report_id(DAYS[-1])

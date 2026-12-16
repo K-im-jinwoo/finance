@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from stock_assistant.swing_delivery import (
-    SWING_POLICY, deliver_once, main, render_swing, summarize_with_hermes, swing_route,
+    SWING_POLICY, deliver_once, main, render_swing, render_weekly, summarize_with_hermes, swing_route,
 )
+from stock_assistant.swing_market import DUAL_STRATEGY, FLOW_TRACK, LEADER_TRACK
 
 ROOT = Path(__file__).resolve().parents[1]
 GIT_BASH = Path('C:/Program Files/Git/bin/bash.exe')
@@ -47,6 +48,72 @@ def run_delivery(root, mode, profile_env, *, environ=None, report=None, response
 
 
 class SwingDeliveryTests(unittest.TestCase):
+    def _dual_report(self):
+        candidates = [
+            {'symbol': str(100000+i), 'name': f'종목{i}', 'turnover': '6500000000',
+             'flow_3d_multiple': '2.15', 'return_20d': '0.3', 'return_5d': '0.045',
+             'strategy_tracks': [FLOW_TRACK if i < 3 else LEADER_TRACK],
+             'news_reference_date': '2026-12-08', 'news_evidence': [
+                 {'title': '업종 동반 상승', 'category': 'THEME', 'url': 'https://news.example/article'}]}
+            for i in range(6)]
+        return {**DAILY_REPORT, 'candidates': candidates, 'news_checked_count': 12,
+                'market_breadth': {'regime': 'STRONG', 'ratio_pct': '69.5', 'total': 200},
+                'tracks': [{'id': FLOW_TRACK, 'candidates': candidates[:3]},
+                           {'id': LEADER_TRACK, 'candidates': candidates[3:]}]}
+
+    def test_dual_daily_text_uses_korean_names_breadth_and_unique_count(self):
+        report = self._dual_report()
+        report['candidates'] = report['candidates'][:1]
+        report['candidates'][0]['strategy_tracks'] = [FLOW_TRACK, LEADER_TRACK]
+        for track in report['tracks']:
+            track['candidates'] = report['candidates']
+        text = render_swing(report, {'100000': (0, 'ONE_OFF')})
+        for fragment in ('기준일 2026-12-08 장마감 기준', '시장 상태: 강세 (20일선 상회 69.5%)', '추천 1종목',
+                         '■ 지속 수급 초입 (최근 3일 연속 자금 유입 · 과열 전 추세 진입)',
+                         '■ 강세 주도주 (시장 대비 최근 1개월 강세 상위 · 정배열 양봉)',
+                         '3일 수급 2.15배', '20일 수익률 +30.00%', '거래대금 65.0억원',
+                         '5일 수익률 +4.50%', '재료 사업·테마 · 업종 동반 상승',
+                         '단발성 가능', 'https://news.example/article'):
+            self.assertIn(fragment, text)
+        self.assertEqual(text.count('1. 종목0 (100000) [두 전략 공통 포착]'), 2)
+        self.assertNotRegex(text, 'SWING_|SW-|P1|P3|보고서')
+        report['market_breadth'].update(regime='WEAK', ratio_pct='25')
+        report['tracks'][1]['candidates'] = []
+        report['candidates'][0]['strategy_tracks'] = [FLOW_TRACK]
+        weak = render_swing(report)
+        self.assertIn('시장 상태: 약세장 주의 (20일선 상회 25.0% · 하락장 구간)', weak)
+        self.assertIn('조건을 충족한 후보가 없습니다.', weak)
+        self.assertNotIn('두 전략 공통 포착', weak)
+
+    def test_daily_delivery_accepts_six_and_rejects_excess_total_or_track(self):
+        for case in ('six', 'seven', 'four_in_one', 'unverified'):
+            report = self._dual_report()
+            if case == 'seven':
+                report['candidates'].append(report['candidates'][0])
+            if case == 'four_in_one':
+                report['tracks'][0]['candidates'].append(report['candidates'][3])
+            if case == 'unverified':
+                report['tracks'][0]['candidates'][0] = {**report['candidates'][0], 'symbol': '999999'}
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                code, _, calls, _ = run_delivery(
+                    Path(directory), 'daily', {'SLACK_SWING_CHANNEL': 'C123AB', 'SLACK_BOT_TOKEN': SLACK_FIXTURE_TOKEN},
+                    report=report, response={'ok': True, 'channel': 'C123AB', 'ts': '1.01'})
+                self.assertEqual((code, len(calls)), (0, 1) if case == 'six' else (1, 0))
+                if calls:
+                    text = json.loads(calls[0].args[0].data)['text']
+                    self.assertIn('추천 6종목', text)
+                    self.assertNotRegex(text, 'SWING_|P1|P3')
+
+    def test_weekly_summary_includes_all_strategies_without_identifiers(self):
+        row = {'trading_days': 3, 'sample_count': 2, 'average_net_return': '0.012', 'win_rate': '0.5',
+               'pending_entry': 1, 'untradable_entry': 0, 'pending_horizon': 2}
+        groups = [{**row, 'strategy': key} for key in (FLOW_TRACK, LEADER_TRACK, DUAL_STRATEGY, SWING_POLICY)]
+        text = render_weekly({**WEEKLY_REPORT, 'summary': [row], 'track_summary': groups})
+        for label in ('전체', '지속 수급 초입', '강세 주도주', '두 전략 공통', '기존 스윙'):
+            self.assertIn('■ ' + label, text)
+        self.assertEqual(text.count('평균 순수익률 +1.20% · 승률 50.0%'), 5)
+        self.assertNotRegex(text, 'SWING_|P1|P3')
+
     def test_daily_and_weekly_use_slack_with_one_swing_header(self):
         for mode, report, environ, expected_channel, expected_title in (
             ('daily', DAILY_REPORT, {}, 'C123AB', '중단기 테마·스윙'),

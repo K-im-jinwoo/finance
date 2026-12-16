@@ -259,6 +259,24 @@ def summarize_performance(records: list[PerformanceRecord]) -> list[dict[str, st
     return summaries
 
 
+def _swing_summary(records):
+    summary = []
+    for days in SWING_HORIZONS:
+        rows = [row for row in records if row.trading_days == days]
+        returns = [row.net_return for row in rows
+                   if row.status is PerformanceStatus.COMPLETE and row.net_return is not None]
+        count = len(returns)
+        summary.append({
+            'trading_days': days, 'sample_count': count,
+            'average_net_return': str(sum(returns) / count) if count else None,
+            'win_rate': str(Decimal(sum(value > 0 for value in returns)) / count) if count else None,
+            'pending_entry': sum(row.status is PerformanceStatus.PENDING_ENTRY for row in rows),
+            'untradable_entry': sum(row.status is PerformanceStatus.UNTRADABLE_ENTRY for row in rows),
+            'pending_horizon': sum(row.status is PerformanceStatus.PENDING_HORIZON for row in rows),
+        })
+    return summary
+
+
 def evaluate_swing_performance(repository, *, evaluated_at, research_database=None) -> dict:
     """Evaluate only swing publications and always show the three policy horizons."""
     if evaluated_at.tzinfo is None:
@@ -273,14 +291,12 @@ def evaluate_swing_performance(repository, *, evaluated_at, research_database=No
             evaluation = _evaluate_report(repository, report, evaluated_at=evaluated_at, horizons=SWING_HORIZONS,
                                           round_trip_cost_bps=SWING_COST_BPS, market_sessions=sessions)
             records.extend(evaluation.records)
-    averages = {row['trading_days']: row for row in summarize_performance(records)}
-    summary = []
-    for days in SWING_HORIZONS:
-        rows = [row for row in records if row.trading_days == days]
-        summary.append({'trading_days': days, 'sample_count': 0, 'average_net_return': None, 'win_rate': None,
-                        **averages.get(days, {}),
-                        'pending_entry': sum(row.status is PerformanceStatus.PENDING_ENTRY for row in rows),
-                        'untradable_entry': sum(row.status is PerformanceStatus.UNTRADABLE_ENTRY for row in rows),
-                        'pending_horizon': sum(row.status is PerformanceStatus.PENDING_HORIZON for row in rows)})
+    by_strategy = {}
+    for record in records:
+        strategy = SWING_POLICY if record.strategy == 'UNAVAILABLE' else record.strategy
+        by_strategy.setdefault(strategy, []).append(record)
+    track_summary = [{'strategy': strategy, **row} for strategy, group in sorted(by_strategy.items())
+                     for row in _swing_summary(group)]
     return {'contract': SWING_POLICY, 'evaluated_at': evaluated_at.astimezone(timezone.utc).isoformat(),
-            'evaluated_reports': len(reports), 'round_trip_cost_bps': str(SWING_COST_BPS), 'summary': summary}
+            'evaluated_reports': len(reports), 'round_trip_cost_bps': str(SWING_COST_BPS),
+            'summary': _swing_summary(records), 'track_summary': track_summary}

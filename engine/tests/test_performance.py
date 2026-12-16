@@ -7,23 +7,64 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from stock_assistant.backtest import SWING_DECISION, SWING_POLICY
 from stock_assistant.models import Decision, ScreeningResult
 from stock_assistant.performance import (
     PerformanceStatus,
     evaluate_all_report_performance,
     evaluate_report_performance,
+    evaluate_swing_performance,
     summarize_performance,
 )
 from stock_assistant.reports import build_candidate_report, report_to_dict
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
-from tests.helpers import make_bars
+from stock_assistant.swing_market import DUAL_STRATEGY, FLOW_TRACK, LEADER_TRACK
+if __package__:
+    from .helpers import make_bars
+else:
+    from tests.helpers import make_bars
 
 
 UTC = timezone.utc
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_swing_summary_counts_each_symbol_once_across_strategies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = StockRepository(Path(directory) / 'stock.sqlite3')
+            store = ResearchData(Path(directory) / 'research.sqlite3', source_database=repo.database_path)
+            published = datetime(2026, 1, 1, 8, tzinfo=UTC)
+            fixtures = [('005930', FLOW_TRACK, 110), ('000660', FLOW_TRACK, 120),
+                        ('035720', LEADER_TRACK, 90), ('035420', DUAL_STRATEGY, 100),
+                        ('051910', SWING_POLICY, None)]
+            store.publish_swing_report(published.date(), {
+                'report_id': 'SW-' + 'b' * 24, 'contract': SWING_POLICY,
+                'policy_version': SWING_POLICY, 'as_of': published.isoformat(),
+                'candidates': [{'symbol': symbol, 'action_decision': SWING_DECISION,
+                                'price': {'strategy': strategy}} for symbol, strategy, _ in fixtures],
+            }, observed_at=published)
+            repo.save_bars([
+                replace(bar, source='KRX_OPEN_API', open=Decimal(100), close=Decimal(close),
+                        high=Decimal(120), low=Decimal(90))
+                for symbol, _, close in fixtures if close is not None
+                for bar in make_bars(symbol, count=5, start=date(2026, 1, 2))])
+            report = evaluate_swing_performance(repo, evaluated_at=datetime(2026, 1, 8, tzinfo=UTC),
+                                                research_database=store.path)
+            three, five, ten = report['summary']
+            self.assertEqual((three['sample_count'], three['pending_entry']), (4, 1))
+            self.assertEqual(Decimal(three['average_net_return']), Decimal('0.047'))
+            self.assertEqual(Decimal(three['win_rate']), Decimal('0.5'))
+            self.assertEqual([five['pending_horizon'], ten['pending_horizon']], [4, 4])
+            groups = {(r['strategy'], r['trading_days']): r for r in report['track_summary']}
+            self.assertEqual(len(groups), 12)
+            self.assertEqual(groups[FLOW_TRACK, 3]['sample_count'], 2)
+            self.assertEqual(Decimal(groups[FLOW_TRACK, 3]['average_net_return']), Decimal('0.147'))
+            self.assertEqual(groups[LEADER_TRACK, 3]['win_rate'], '0')
+            self.assertEqual(groups[DUAL_STRATEGY, 3]['sample_count'], 1)
+            self.assertEqual(groups[SWING_POLICY, 10]['pending_entry'], 1)
+            self.assertIsNone(groups[FLOW_TRACK, 5]['average_net_return'])
+
     def _repository_with_report(self, directory: str) -> tuple[StockRepository, str]:
         repository = StockRepository(Path(directory) / "stock.sqlite3")
         signal_at = datetime(2026, 1, 10, 12, tzinfo=UTC)

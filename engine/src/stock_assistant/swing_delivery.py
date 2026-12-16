@@ -13,11 +13,14 @@ import tempfile
 
 from .backtest import SWING_POLICY
 from .daytrade.service_runtime import SlackSender, TelegramSender
+from .swing_market import DUAL_STRATEGY, FLOW_TRACK, TRACK_DESCRIPTIONS, TRACK_LABELS
 from .swing_theme import KST
 from .telegram_routing import BotChannel, resolve_telegram_route, telegram_bot_id, with_channel_header
 
 THEMES = {'CONTRACT': '수주·계약', 'EARNINGS': '실적', 'POLICY': '정책',
           'APPROVAL': '인허가', 'THEME': '사업·테마'}
+# Daily snapshots include the evidence in both the unique list and the track sections.
+MAX_REPORT_BYTES = 200_000
 DURATIONS = {'ONE_OFF': '단발성 가능 · 후속 재료 확인',
              'POTENTIALLY_PERSISTENT': '지속 가능 · 이행 및 후속 공시 확인',
              'UNCLEAR': '지속성 확인 필요'}
@@ -73,32 +76,71 @@ def summarize_with_hermes(report, runner):
         return {}
 
 
+def _candidate_lines(row, rank, summaries, track=None):
+    index, duration = summaries.get(row['symbol'], (0, 'UNCLEAR'))
+    evidence = row['news_evidence'][index]
+    title = f"{rank}. {row['name']} ({row['symbol']})"
+    if track is None:
+        metrics = f"거래대금 {float(row['turnover_multiple']):.2f}배"
+    else:
+        if len(row.get('strategy_tracks', [])) > 1 or row.get('price', {}).get('strategy') == DUAL_STRATEGY:
+            title += ' [두 전략 공통 포착]'
+        key = (f"3일 수급 {float(row['flow_3d_multiple']):.2f}배" if track == FLOW_TRACK
+               else f"20일 수익률 {float(row['return_20d']):+.2%}")
+        metrics = (f"{key} · 거래대금 {float(row['turnover']) / 100_000_000:,.1f}억원"
+                   f" · 5일 수익률 {float(row['return_5d']):+.2%}")
+    return [f'{title} · {metrics}', f"재료 {THEMES[evidence['category']]} · {evidence['title'][:150]}",
+            f"{DURATIONS[duration]} · 뉴스 기준일 {row['news_reference_date']}", evidence['url'][:300]]
+
+
 def render_swing(report, summaries=None):
     summaries = summaries or {}
-    lines = ['중단기 테마·스윙', f"보고서 {report['report_id']} · KRX 기준일 {report['price_session']}",
-             f"뉴스 검증 {report['news_checked_count']}종목 · 후보 {len(report['candidates'])}종목"]
-    for rank, row in enumerate(report['candidates'], 1):
-        index, duration = summaries.get(row['symbol'], (0, 'UNCLEAR'))
-        evidence = row['news_evidence'][index]
-        lines.extend([f"{rank}. {row['name']} ({row['symbol']}) · 거래대금 {float(row['turnover_multiple']):.2f}배",
-                      f"재료 {THEMES[evidence['category']]} · {evidence['title'][:150]}",
-                      f"{DURATIONS[duration]} · 뉴스 기준일 {row['news_reference_date']}",
-                      evidence['url'][:300]])
-    if not report['candidates']:
-        lines.append('검증된 재료를 갖춘 후보가 없습니다.')
+    lines = ['중단기 테마·스윙', f"기준일 {report['price_session']} 장마감 기준"]
+    if report.get('tracks'):
+        breadth = report.get('market_breadth')
+        if not breadth or breadth.get('total') == 0:
+            lines.append('시장 상태: 확인 불가')
+        else:
+            weak = breadth['regime'] == 'WEAK'
+            state = '약세장 주의' if weak else '강세'
+            caution = ' · 하락장 구간' if weak else ''
+            lines.append(f"시장 상태: {state} (20일선 상회 {float(breadth['ratio_pct']):.1f}%{caution})")
+        lines.append(f"추천 {len(report['candidates'])}종목")
+        if report.get('news_unchecked_count'):
+            lines.append(f"뉴스 조회 한도로 미검증 {report['news_unchecked_count']}종목")
+        for track in report['tracks']:
+            key = track['id']
+            lines.extend(['', f'■ {TRACK_LABELS[key]} ({TRACK_DESCRIPTIONS[key]})'])
+            for rank, row in enumerate(track['candidates'], 1):
+                lines.extend(_candidate_lines(row, rank, summaries, key))
+            if not track['candidates']:
+                lines.append('조건을 충족한 후보가 없습니다.')
+    else:
+        lines.append(f"추천 {len(report['candidates'])}종목")
+        for rank, row in enumerate(report['candidates'], 1):
+            lines.extend(_candidate_lines(row, rank, summaries))
+        if not report['candidates']:
+            lines.append('검증된 재료를 갖춘 후보가 없습니다.')
     lines.append('리서치 전용 · 실주문 없음')
     return with_channel_header('\n'.join(lines), BotChannel.SWING)
 
 
 def render_weekly(report):
     lines = [f"스윙 주간 성과 · 발행 보고서 {report['evaluated_reports']}건 · 왕복 30bp"]
-    for row in report['summary']:
-        average = row['average_net_return']
-        win_rate = row['win_rate']
-        outcome = '평가 완료 자료 없음' if average is None else f'평균 순수익률 {float(average):+.2%} · 승률 {float(win_rate):.1%}'
-        lines.append(f"{row['trading_days']}거래일 {row['sample_count']}건 · {outcome} · "
-                     f"진입 미확인 {row['pending_entry']} · 거래 불가 {row['untradable_entry']} · "
-                     f"평가 대기 {row['pending_horizon']}")
+    groups = {'전체': report['summary']}
+    labels = {**TRACK_LABELS, DUAL_STRATEGY: '두 전략 공통'}
+    for row in report.get('track_summary', []):
+        groups.setdefault(labels.get(row['strategy'], '기존 스윙'), []).append(row)
+    for label, rows in groups.items():
+        if len(groups) > 1:
+            lines.extend(['', f'■ {label}'])
+        for row in rows:
+            average, win_rate = row['average_net_return'], row['win_rate']
+            outcome = ('평가 완료 자료 없음' if average is None else
+                       f'평균 순수익률 {float(average):+.2%} · 승률 {float(win_rate):.1%}')
+            lines.append(f"{row['trading_days']}거래일 {row['sample_count']}건 · {outcome} · "
+                         f"진입 미확인 {row['pending_entry']} · 거래 불가 {row['untradable_entry']} · "
+                         f"평가 대기 {row['pending_horizon']}")
     return with_channel_header('\n'.join(lines), BotChannel.SWING)
 
 
@@ -133,6 +175,29 @@ def _load_hermes_runner(profile):
     return module.run_specialist
 
 
+def _validate_daily_candidates(report):
+    candidates = report['candidates']
+    if not isinstance(candidates, list) or len(candidates) > 6:
+        raise ValueError('SWING_REPORT_CONTRACT_INVALID')
+    tracks = report.get('tracks')
+    if not tracks:
+        return
+    by_symbol = {row['symbol']: row for row in candidates}
+    if (not isinstance(tracks, list) or len(tracks) > 2 or len(by_symbol) != len(candidates)
+            or len({track['id'] for track in tracks}) != len(tracks)):
+        raise ValueError('SWING_REPORT_CONTRACT_INVALID')
+    displayed = set()
+    for track in tracks:
+        rows = track['candidates']
+        if (track['id'] not in TRACK_LABELS or not isinstance(rows, list) or len(rows) > 3
+                or len({row['symbol'] for row in rows}) != len(rows)
+                or any(row != by_symbol.get(row['symbol']) for row in rows)):
+            raise ValueError('SWING_REPORT_CONTRACT_INVALID')
+        displayed.update(row['symbol'] for row in rows)
+    if displayed != by_symbol.keys():
+        raise ValueError('SWING_REPORT_CONTRACT_INVALID')
+
+
 def main(argv=None):
     from dotenv import dotenv_values
 
@@ -162,8 +227,8 @@ def main(argv=None):
                 raise ValueError('SWING_TELEGRAM_TOKEN_REQUIRED')
         if args.mode == 'check':
             return 0
-        raw = sys.stdin.buffer.read(100_001)
-        if len(raw) > 100_000:
+        raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
             raise ValueError('SWING_REPORT_TOO_LARGE')
         report = json.loads(raw)
         if not isinstance(report, dict) or report.get('contract') != SWING_POLICY:
@@ -175,9 +240,9 @@ def main(argv=None):
             if report.get('status') != 'READY':
                 print('STOCK_SWING status=VERIFY_PENDING', file=sys.stderr)
                 return 1
-            if (report.get('orders_enabled') is not False or not re.fullmatch(r'SW-[a-f0-9]{24}', report['report_id'])
-                    or not isinstance(report['candidates'], list) or len(report['candidates']) > 3):
+            if report.get('orders_enabled') is not False or not re.fullmatch(r'SW-[a-f0-9]{24}', report['report_id']):
                 raise ValueError('SWING_REPORT_CONTRACT_INVALID')
+            _validate_daily_candidates(report)
             try:
                 summaries = summarize_with_hermes(report, _load_hermes_runner(args.profile)) if report['candidates'] else {}
             except (ImportError, OSError):

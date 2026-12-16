@@ -22,7 +22,7 @@ from .validation import parse_decimal, validate_analysis_time
 from .dart_research import DartResearchCollector
 from .research_data import ResearchData
 from .research_workflow import collect_calendar, collect_targeted_news, market_session, import_reviews, review_queue
-from .unified_research import build_recommendations, render_recommendations
+from .unified_research import build_recommendations, render_recommendations, render_user_recommendations
 from .providers.http import ProviderError
 
 
@@ -96,7 +96,7 @@ def main(argv=None) -> int:
     refresh.add_argument("--archive-pages", type=int, help="default: 25 for actionable research, 5 otherwise")
     refresh.add_argument("--symbols")
     refresh.add_argument("--actionable", action="store_true")
-    refresh.add_argument("--format", choices=("json", "text"), default="text")
+    refresh.add_argument("--format", choices=("json", "text", "delivery-json"), default="text")
     swing = commands.choices["refresh-swing"]
     for option in ("--krx-auth-key-file", "--toss-client-id-file", "--toss-client-secret-file"):
         swing.add_argument(option, type=Path, required=True)
@@ -182,6 +182,10 @@ def main(argv=None) -> int:
                         actionable=args.actionable)
                     if args.format == 'text':
                         print(render_recommendations(result))
+                        return 0
+                    if args.format == 'delivery-json':
+                        print(json.dumps({"report_id": result["report_id"],
+                                          "text": render_user_recommendations(result)}, ensure_ascii=False))
                         return 0
             elif args.command == "collect-calendar":
                 from .research_calendar import ExistingTokenCalendarClient

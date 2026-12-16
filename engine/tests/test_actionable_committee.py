@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -22,7 +23,9 @@ from stock_assistant.research_data import ResearchData
 from stock_assistant.research_focus import choose_actionable_focus
 from stock_assistant.research_repository import ReadOnlyResearchRepository
 from stock_assistant.unified_cycle import refresh_unified
-from stock_assistant.unified_research import POLICY_VERSION_ACTIONABLE, build_recommendations, render_recommendations
+from stock_assistant.unified_research import (
+    POLICY_VERSION_ACTIONABLE, _rank_quality_ties, build_recommendations, render_recommendations,
+)
 from tests.helpers import make_bars
 from tests.test_dart_research import FakeDart
 from tests.test_screening import AS_OF, samsung
@@ -93,6 +96,64 @@ class ActionableScreeningTests(unittest.TestCase):
             cursor = self.store.latest("dart_cursor", symbol, as_of=AS_OF)["payload"]
             cursor["end"] = cursor_end
             self.store.put("dart_cursor", symbol, cursor, observed_at=AS_OF)
+
+    def test_caution_downgrades_before_limiting_even_without_focus_analysis(self):
+        self._seed_bundle("005930", "삼성전자")
+        self._seed_bundle("000200", "대체후보")
+        options = dict(as_of=AS_OF, expected_session=date(2026, 9, 19), actionable=True)
+        for signal in ({"grade": "CAUTION"}, {"grade_label": "차트 주의"}, {"grade": "CHART_CAUTION"}):
+            with self.subTest(signal=signal):
+                report = build_recommendations(self.reader, self.store, **options, max_candidates=1,
+                    actionable_focus={"selected": [{"symbol": "005930", "chart_signal": signal}]})
+                self.assertEqual(report["candidates"][0]["symbol"], "000200")
+                row = next(r for r in report["evaluations"] if r["symbol"] == "005930")
+                self.assertEqual(row["action_decision"], "WATCH")
+                for key in ("warnings", "reasons"):
+                    self.assertIn("차트 주의 등급으로 매수 보류", row[key])
+        with patch("stock_assistant.chart_analysis.compute_full_chart_analysis",
+                   return_value={"trade_plan": {"grade": "CHART_CAUTION"}}):
+            report = build_recommendations(self.reader, self.store, **options, actionable_focus={})
+            self.assertEqual(report["decision_counts"], {"WATCH": 2})
+        with patch("stock_assistant.chart_analysis.compute_full_chart_analysis", side_effect=ValueError):
+            report = build_recommendations(self.reader, self.store, **options, actionable_focus={})
+            self.assertEqual(report["decision_counts"], {"BUY_RECOMMENDATION": 2})
+
+    def test_quality_breaks_perfect_score_tie_without_changing_scores(self):
+        self._seed_bundle("005930", "현금창출우수", ocf_scale=Decimal("2"))
+        self._seed_bundle("000200", "일반기업", ocf_scale=Decimal("1.1"))
+        report = build_recommendations(self.reader, self.store, as_of=AS_OF,
+            expected_session=date(2026, 9, 19), actionable=True,
+            actionable_focus={"selected": [{"symbol": "000200"}, {"symbol": "005930"}]})
+        first, second = report["candidates"]
+        self.assertEqual(first["symbol"], "005930")
+        self.assertGreater(Decimal(first["quality_tie_breaker"]), Decimal(second["quality_tie_breaker"]))
+        for row in (first, second):
+            self.assertEqual(Decimal(row["financial_score"]), 100)
+            self.assertEqual(Decimal(row["total_score"]), 85)
+
+    def test_quality_uses_prior_disclosure_and_renormalizes_missing_cash_flow(self):
+        rows, sources = [], {}
+        for symbol, cash, fcf in (("000100", 240, None), ("000200", 120, 60)):
+            rows.append(dict(symbol=symbol, action_decision="BUY_RECOMMENDATION", total_score=85,
+                             financial_score=100, in_cooldown=False, source_input_ids=[]))
+            snap = dict(operating_income=120, operating_cash_flow=cash, free_cash_flow=fcf,
+                        annual_operating_income=100, ttm_period_end="2026-06-30",
+                        period_end="2025-12-31", published_at=AS_OF.isoformat())
+            review = Mock(symbol=symbol, source_inputs={"financial": snap})
+            sources[symbol] = review, {"payload": {"statement_basis": "CFS"}}
+        for basis, income, published in (("CFS", 110, AS_OF), ("OFS", 60, AS_OF),
+                                         ("CFS", 70, AS_OF + timedelta(days=1))):
+            old = dict(symbol="000100", ttm_period_end="2026-03-31",
+                       ttm_operating_income=income, published_at=published.isoformat())
+            self.store.put("financial_bundle", "000100",
+                           dict(status="COLLECTED", statement_basis=basis, snapshot=old), observed_at=AS_OF)
+        _rank_quality_ties(rows, sources, {}, self.store, AS_OF, limit=2)
+        # Only 000100 has a previous TTM. Its growth is lower than 000200's annual comparison.
+        by_symbol = {r["symbol"]: r for r in rows}
+        self.assertEqual(by_symbol["000100"]["quality_tie_breaker"], Decimal(4000) / 75)
+        self.assertEqual(len(by_symbol["000100"]["source_input_ids"]), 1)
+        self.assertEqual(by_symbol["000200"]["quality_tie_breaker"], 60)
+        self.assertEqual(rows[0]["symbol"], "000200")
 
     def test_price_first_focus_excludes_non_ready_and_diversifies_tiers_with_cooldown(self):
         # 000100: F=100 but price NOT READY (downtrend) -> must be excluded from focus
@@ -414,11 +475,12 @@ class ActionableCycleShellTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.docker_args = self.root / "docker-args.txt"
+        self.chart_args = self.root / "chart-args.txt"
         self.brief_args = self.root / "brief-args.txt"
         self.envfile = self.root / "candidate.env"
         self.envfile.write_text("# offline fixture\n", encoding="utf-8")
         self.report_id = "UR-" + "b" * 24
-        self.report = f"통합 종목 연구 · 다음 거래일 조건부\n보고서: {self.report_id}\n1. 현대모비스 (012330)"
+        self.report = "📊 장기투자 후보 1종목\n1. 현대모비스 (012330)"
 
         docker = self.bin / "docker"
         docker.write_text("""#!/bin/sh
@@ -430,11 +492,18 @@ case "$*" in
   *) exit 33 ;;
 esac
 """, encoding="utf-8", newline="\n")
+        chart = self.bin / "chart-python"
+        chart.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > "$CHART_ARGS_FILE"
+printf 'MEDIA:/fixture/candidate.png\\n'
+exit "${FAKE_CHART_EXIT:-0}"
+""", encoding="utf-8", newline="\n")
+        chart.chmod(0o755)
         brief_py = self.bin / "brief-python"
         brief_py.write_text("""#!/bin/sh
-printf '%s\\n' "$*" > "$BRIEF_ARGS_FILE"
-if [ "${FAKE_BRIEF_EXIT:-0}" != 0 ]; then exit "$FAKE_BRIEF_EXIT"; fi
+printf '%s\\n' "$@" > "$BRIEF_ARGS_FILE"
 printf '투자위원회 요약\\n- [1] 현대모비스 Bull/Bear\\n'
+exit "${FAKE_BRIEF_EXIT:-0}"
 """, encoding="utf-8", newline="\n")
         docker.chmod(0o755)
         brief_py.chmod(0o755)
@@ -444,23 +513,92 @@ printf '투자위원회 요약\\n- [1] 현대모비스 Bull/Bear\\n'
             "STOCK_CANDIDATE_ENV_FILE": self.envfile.as_posix(),
             "STOCK_UNIFIED_ENABLED": "true",
             "STOCK_NEWS_ENABLED": "false",
-            "STOCK_CANDIDATE_CHARTS": "false",
+            "STOCK_CANDIDATE_CHARTS": "true",
+            "STOCK_CHART_PYTHON": chart.as_posix(),
+            "STOCK_CHART_OUTPUT_DIR": self.root.as_posix(),
+            "CHART_ARGS_FILE": self.chart_args.as_posix(),
             "STOCK_ACTIONABLE_ENABLED": "true",
             "STOCK_COMMITTEE_BRIEF": "true",
             "STOCK_COMMITTEE_PYTHON": brief_py.as_posix(),
             "STOCK_COMMITTEE_SCRIPT": "/fixture/stock-committee-brief.py",
             "DOCKER_ARGS_FILE": self.docker_args.as_posix(),
             "BRIEF_ARGS_FILE": self.brief_args.as_posix(),
-            "FAKE_REPORT": self.report,
+            "FAKE_REPORT": json.dumps({"report_id": self.report_id, "text": self.report}),
         }
 
-    def test_shell_passes_actionable_and_emits_committee_brief(self):
+    def test_morning_and_weekly_skip_both_helpers_even_when_enabled(self):
+        lines = ["📊 장기투자 후보 5종목", "시세·뉴스 기준 2026-12-15", "모두 관찰 종목입니다.",
+                 "전 종목 3년 위험 이력 조사 완료", "일부 수집 안내"]
+        for rank in range(1, 6):
+            lines.extend(["", f"{rank}. 후보 {rank} · 총점 80점", "   돌파 대기"])
+        lines.extend(["", "이 보고서는 실제 주문을 실행하지 않습니다."])
+        body = "\n".join(lines)
+        env = {**self.env, "FAKE_REPORT": json.dumps({"report_id": self.report_id, "text": body})}
+        for args in (["morning"], ["morning-window", str(int(time.time()) + 120)], ["weekly"]):
+            with self.subTest(mode=args[0]):
+                res = subprocess.run([SHELL, SCRIPT.as_posix(), *args], env=env, capture_output=True,
+                                     text=True, encoding="utf-8", timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "[장기]\n" + body + "\n")
+                self.assertEqual(len(res.stdout.splitlines()), 23)
+                self.assertFalse(self.chart_args.exists())
+                self.assertFalse(self.brief_args.exists())
+        self.assertEqual(self.docker_args.read_text(encoding="utf-8").count("--format delivery-json"), 3)
+
+    def test_evening_passes_validated_id_and_report_chart_directory(self):
+        chart_dir = self.root / self.report_id
+        chart_dir.mkdir()
         res = subprocess.run([SHELL, SCRIPT.as_posix(), "evening"], env=self.env,
+                             capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, f"[장기]\n{self.report}\n투자위원회 요약\n- [1] 현대모비스 Bull/Bear\n"
+                                     "MEDIA:/fixture/candidate.png\n")
+        self.assertNotIn("UR-", res.stdout)
+        chart = self.chart_args.read_text(encoding="utf-8").splitlines()
+        brief = self.brief_args.read_text(encoding="utf-8").splitlines()
+        for args in (chart, brief):
+            self.assertEqual(args.count("--report-id"), 1)
+            self.assertEqual(args[args.index("--report-id") + 1], self.report_id)
+        self.assertEqual(chart[chart.index("--output-dir") + 1], self.root.as_posix())
+        self.assertEqual(brief[brief.index("--chart-dir") + 1], chart_dir.as_posix())
+
+    def test_invalid_delivery_aborts_before_display_or_committee(self):
+        for raw in ("not json", "{}", '{"text":"ok","report_id":"UR-123"}',
+                    '{"report_id":"' + self.report_id + '","text":"x","text":"y"}',
+                    *[json.dumps({"report_id": self.report_id, "text": body})
+                      for body in ("  ", "내부 UR-123", "MEDIA:/fixture", None)]):
+            with self.subTest(raw=raw):
+                res = subprocess.run([SHELL, SCRIPT.as_posix(), "evening"],
+                    env={**self.env, "FAKE_REPORT": raw, "STOCK_ACTIONABLE_ENABLED": "false"},
+                    capture_output=True, text=True, encoding="utf-8", timeout=15)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("stage=VALIDATE_DELIVERY", res.stderr)
+                self.assertEqual(res.stdout, "")
+                self.assertFalse(self.chart_args.exists())
+                self.assertFalse(self.brief_args.exists())
+
+    def test_evening_helper_errors_discard_partial_output_and_keep_body(self):
+        (self.root / self.report_id).mkdir()
+        env = {**self.env, "FAKE_CHART_EXIT": "7", "FAKE_BRIEF_EXIT": "2"}
+        res = subprocess.run([SHELL, SCRIPT.as_posix(), "evening"], env=env,
+                             capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "[장기]\n" + self.report + "\n")
+        self.assertIn("차트 첨부 실패", res.stderr)
+        self.assertIn("투자위원회 요약 실패", res.stderr)
+        self.assertTrue(self.chart_args.exists())
+        self.assertNotIn("--chart-dir", self.brief_args.read_text(encoding="utf-8"))
+
+    def test_shell_passes_actionable_and_emits_committee_brief(self):
+        res = subprocess.run([SHELL, SCRIPT.as_posix(), "evening"], env={**self.env, "STOCK_CANDIDATE_CHARTS": "false"},
                              capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(res.stdout.startswith("[장기]\n"), res.stdout)
         self.assertIn("--actionable", self.docker_args.read_text(encoding="utf-8"))
-        self.assertIn("--report-id " + self.report_id, self.brief_args.read_text(encoding="utf-8"))
+        self.assertFalse(self.chart_args.exists())
+        brief = self.brief_args.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(brief[brief.index("--report-id") + 1], self.report_id)
+        self.assertNotIn("--chart-dir", brief)
         self.assertIn("투자위원회 요약", res.stdout)
         self.assertIn("현대모비스", res.stdout)
 
@@ -468,8 +606,8 @@ printf '투자위원회 요약\\n- [1] 현대모비스 Bull/Bear\\n'
         res = subprocess.run([SHELL, SCRIPT.as_posix(), "evening"], env={**self.env, "FAKE_BRIEF_EXIT": "2"},
                              capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(self.report, res.stdout)
-        self.assertIn("투자위원회 요약 실패", res.stdout)
+        self.assertEqual(res.stdout, f"[장기]\n{self.report}\nMEDIA:/fixture/candidate.png\n")
+        self.assertIn("투자위원회 요약 실패", res.stderr)
 
     def test_daily_refresh_mode_only_refreshes_prices_silently(self):
         res = subprocess.run([SHELL, SCRIPT.as_posix(), "daily-refresh"], env=self.env,

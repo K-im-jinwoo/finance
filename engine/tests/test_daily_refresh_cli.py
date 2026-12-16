@@ -20,8 +20,12 @@ from stock_assistant.providers.http import JsonResponse, get_json
 from stock_assistant.providers.krx import KRX_DAILY_ENDPOINTS, KRX_SECURITY_ENDPOINTS
 from stock_assistant.providers.toss import TossMarketDataClient
 from stock_assistant.repository import StockRepository
-from test_daily_refresh import SYMBOLS, bar, calendar, security
-from test_daily_requests import Response
+if __package__:
+    from .test_daily_refresh import SYMBOLS, bar, calendar, security
+    from .test_daily_requests import Response
+else:
+    from test_daily_refresh import SYMBOLS, bar, calendar, security
+    from test_daily_requests import Response
 
 
 NOW = datetime(2026, 10, 6, 3, tzinfo=timezone.utc)

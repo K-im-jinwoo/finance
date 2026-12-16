@@ -65,19 +65,17 @@ case "${STOCK_COMMITTEE_BRIEF:-false}" in
 esac
 
 emit_candidate_charts() {
-  chart_report_id=$(printf '%s\n' "$1" | sed -n 's/^보고서: //p')
   chart_python=${STOCK_CHART_PYTHON:-/home/ubuntu/.hermes/hermes-agent/venv/bin/python}
   chart_state=${STOCK_STATE_HOST_DIR:-/srv/stock-assistant/state}
   chart_home=${HERMES_HOME:-/home/ubuntu/.hermes/profiles/stock-cio}
   PYTHONPATH="$project_root/src" "$chart_python" -m stock_assistant.candidate_charts \
     --database "$chart_state/stock-assistant.sqlite3" \
     --research-database "$chart_state/unified-research-inputs.sqlite3" \
-    --report-id "$chart_report_id" --format telegram \
+    --report-id "$1" --format telegram \
     --output-dir "${STOCK_CHART_OUTPUT_DIR:-$chart_home/cache/candidate-charts}"
 }
 
 emit_committee_brief() {
-  brief_report_id=$(printf '%s\n' "$1" | sed -n 's/^보고서: //p')
   brief_python=${STOCK_COMMITTEE_PYTHON:-${STOCK_CHART_PYTHON:-/home/ubuntu/.hermes/hermes-agent/venv/bin/python}}
   brief_state=${STOCK_STATE_HOST_DIR:-/srv/stock-assistant/state}
   brief_home=${HERMES_HOME:-/home/ubuntu/.hermes/profiles/stock-cio}
@@ -87,12 +85,12 @@ emit_committee_brief() {
     "$brief_python" "$brief_script" \
       --database "$brief_state/stock-assistant.sqlite3" \
       --research-database "$brief_state/unified-research-inputs.sqlite3" \
-      --report-id "$brief_report_id" --chart-dir "$brief_chart_dir" --format telegram
+      --report-id "$1" --chart-dir "$brief_chart_dir" --format telegram
   else
     "$brief_python" "$brief_script" \
       --database "$brief_state/stock-assistant.sqlite3" \
       --research-database "$brief_state/unified-research-inputs.sqlite3" \
-      --report-id "$brief_report_id" --format telegram
+      --report-id "$1" --format telegram
   fi
 }
 
@@ -137,38 +135,64 @@ if [ "${STOCK_UNIFIED_ENABLED:-false}" = true ]; then
     --client-id-file /run/secrets/naver-news-client-id --client-secret-file /run/secrets/naver-news-client-secret \
     --usage-database /var/lib/stock/news-api-usage.sqlite3 \
     --toss-client-id-file /run/secrets/toss-client-id --toss-client-secret-file /run/secrets/toss-client-secret \
-    $actionable_args --format text)
+    $actionable_args --format delivery-json)
+  stage=VALIDATE_DELIVERY
+  # Only the validated single-line ID precedes the multiline body. Never eval either field.
+  delivery=$(printf '%s\n' "$unified_output" | python3 -c '
+import json, re, sys
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+try:
+    data = json.load(sys.stdin, object_pairs_hook=unique_object)
+    if not isinstance(data, dict) or set(data) != {"report_id", "text"}:
+        raise ValueError
+    rid, text = data["report_id"], data["text"]
+    if not isinstance(rid, str) or not re.fullmatch(r"UR-[0-9a-f]{24}", rid):
+        raise ValueError
+    if not isinstance(text, str) or not text.strip() or any(s in text for s in ("UR-", "\0", "MEDIA:")):
+        raise ValueError
+    print(rid)
+    print(text)
+except (TypeError, ValueError):
+    sys.exit("Invalid unified delivery")
+')
+  newline='
+'
+  report_id=${delivery%%"$newline"*}
+  user_text=${delivery#*"$newline"}
   if [ "$mode" = weekly ]; then
     stage=PERFORMANCE
     compose exec -T stock-assistant python -m stock_assistant evaluate-all-performance \
       --database "$database" --research-database /var/lib/stock/unified-research-inputs.sqlite3 \
       --as-of "$(date +%Y-%m-%dT%H:%M:%S.%6N%:z)" >/dev/null
   fi
-  printf '[장기]\n%s\n' "$unified_output"
-  chart_output=""
-  chart_failed=false
-  rendered_chart_dir=""
-  if [ "${STOCK_CANDIDATE_CHARTS:-false}" = true ]; then
-    stage=CANDIDATE_CHARTS
-    chart_report_id=$(printf '%s\n' "$unified_output" | sed -n 's/^보고서: //p')
-    chart_home=${HERMES_HOME:-/home/ubuntu/.hermes/profiles/stock-cio}
-    chart_base_dir=${STOCK_CHART_OUTPUT_DIR:-$chart_home/cache/candidate-charts}
-    if chart_output=$(emit_candidate_charts "$unified_output"); then
-      rendered_chart_dir="$chart_base_dir/$chart_report_id"
-    else
-      chart_failed=true
+  printf '[장기]\n%s\n' "$user_text"
+  if [ "$mode" = evening ]; then
+    chart_output=""
+    rendered_chart_dir=""
+    if [ "${STOCK_CANDIDATE_CHARTS:-false}" = true ]; then
+      stage=CANDIDATE_CHARTS
+      chart_home=${HERMES_HOME:-/home/ubuntu/.hermes/profiles/stock-cio}
+      chart_base_dir=${STOCK_CHART_OUTPUT_DIR:-$chart_home/cache/candidate-charts}
+      if chart_output=$(emit_candidate_charts "$report_id"); then
+        rendered_chart_dir="$chart_base_dir/$report_id"
+      else
+        chart_output=""
+        printf '기술적 차트 첨부 실패 · 후보 보고서와 판정은 유지합니다.\n' >&2
+      fi
     fi
-  fi
-  if [ "${STOCK_COMMITTEE_BRIEF:-false}" = true ]; then
-    stage=COMMITTEE_BRIEF
-    if ! emit_committee_brief "$unified_output" "$rendered_chart_dir"; then
-      printf '투자위원회 요약 실패 · 후보 보고서와 판정은 유지합니다.\n'
+    if [ "${STOCK_COMMITTEE_BRIEF:-false}" = true ]; then
+      stage=COMMITTEE_BRIEF
+      if ! brief_output=$(emit_committee_brief "$report_id" "$rendered_chart_dir"); then
+        printf '투자위원회 요약 실패 · 후보 보고서와 판정은 유지합니다.\n' >&2
+      elif [ -n "$brief_output" ]; then
+        printf '%s\n' "$brief_output"
+      fi
     fi
-  fi
-  if [ "${STOCK_CANDIDATE_CHARTS:-false}" = true ]; then
-    if [ "$chart_failed" = true ]; then
-      printf '기술적 차트 첨부 실패 · 후보 보고서와 판정은 유지합니다.\n'
-    elif [ -n "$chart_output" ]; then
+    if [ -n "$chart_output" ]; then
       printf '%s\n' "$chart_output"
     fi
   fi

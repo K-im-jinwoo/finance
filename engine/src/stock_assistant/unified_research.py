@@ -1,11 +1,12 @@
 """Opt-in financial -> news -> total -> conditional buy recommendations."""
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 
 from .dart_research import decode_bundle, stored_filings
 from .financial_research import evaluate_financial
@@ -39,6 +40,7 @@ _ADVISORY_LABELS = {
     "SEPARATE_ASSET_POLICY_REQUIRED": "별도 자산군 정책 대상",
 }
 _RANK_BADGES = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣")
+CHART_HOLD = "차트 주의 등급으로 매수 보류"
 
 
 def price_review(symbol, bars, *, as_of, expected_session=None, verified_close_at=None):
@@ -297,6 +299,103 @@ def _latest_news_reference_date(*records):
     return max(dates, default=None)
 
 
+def _chart_signal(bars):
+    if len(bars) < 61:
+        return None
+    from .chart_analysis import compute_full_chart_analysis
+    try:
+        analysis = compute_full_chart_analysis(bars)
+    except ValueError:
+        return None
+    plan = (analysis or {}).get("trade_plan") or {}
+    if not plan:
+        return None
+    primary = (analysis.get("patterns") or {}).get("primary")
+    signal = {key: plan.get(key) for key in ("grade", "grade_label", "reasons", "annotations",
+                                            "breakout_price", "support_price", "stop_loss")}
+    signal["primary_pattern"] = ({k: primary.get(k) for k in ("code", "name_ko", "status")}
+                                 if primary else None)
+    return signal
+
+
+def _chart_caution(signal):
+    return (signal.get("grade") in {"CAUTION", "CHART_CAUTION", "차트 주의"}
+            or "차트 주의" in (signal.get("grade_label") or ""))
+
+
+def _quality_inputs(financial, bundle, store, as_of, inputs):
+    """Use only known periods on the same statement basis, including earlier TTM filings."""
+    snap = financial.source_inputs.get("financial") or {}
+    op = Decimal(str(snap.get("operating_income") or 0))
+    if op <= 0:
+        return (None, None, None)
+    period = snap.get("ttm_period_end") or snap.get("period_end")
+    basis = bundle["payload"].get("statement_basis") if bundle else None
+    previous = []
+    for item in financial.source_inputs.get("history", []):
+        if item["period_end"] < period and item.get("statement_basis") == basis:
+            previous.append((item["period_end"], item["published_at"], "", item["operating_income"]))
+    if snap.get("period_end") and snap["period_end"] < period and snap.get("annual_operating_income") is not None:
+        previous.append((snap["period_end"], snap["published_at"], "", snap["annual_operating_income"]))
+    if basis and period:
+        for record in store.records("financial_bundle", financial.symbol, as_of=as_of):
+            payload = record["payload"]
+            old = payload.get("snapshot") or {}
+            end = old.get("ttm_period_end")
+            if (payload.get("status") == "COLLECTED" and payload.get("statement_basis") == basis
+                    and old.get("symbol") == financial.symbol and end and end < period
+                    and old.get("ttm_operating_income") is not None
+                    and datetime.fromisoformat(record["observed_at"]) <= as_of
+                    and datetime.fromisoformat(old["published_at"]) <= as_of):
+                previous.append((end, old["published_at"], record["input_id"], old["ttm_operating_income"]))
+    growth = None
+    if previous:
+        _, _, source, income = max(previous, key=lambda x: (x[0], datetime.fromisoformat(x[1])))
+        if income is not None and Decimal(str(income)) > 0:
+            growth = op / Decimal(str(income)) - 1
+            if source:
+                inputs.add(source)
+
+    def ratio(field):
+        return Decimal(str(snap[field])) / op if snap.get(field) is not None else None
+
+    return ratio("operating_cash_flow"), growth, ratio("free_cash_flow")
+
+
+def _rank_quality_ties(rows, sources, focus, store, as_of, limit):
+    """Reorder only tied slots, retaining focus priority and the existing fallback order."""
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        if row["action_decision"] in {"BUY_RECOMMENDATION", "WATCH"} and row["financial_score"] == 100:
+            groups[(row["action_decision"], row["total_score"], row["symbol"] in focus,
+                    row["in_cooldown"])].append(index)
+    for slots in groups.values():
+        if len(slots) < 2 or slots[0] >= limit:
+            continue
+        tied = [rows[i] for i in slots]
+        factors = []
+        for row in tied:
+            refs = set(row["source_input_ids"])
+            financial, bundle = sources[row["symbol"]]
+            factors.append(_quality_inputs(financial, bundle, store, as_of, refs))
+            row["source_input_ids"] = sorted(refs)
+        columns = [sorted(x for x in column if x is not None) for column in zip(*factors)]
+        for row, values in zip(tied, factors):
+            points, weight = Decimal(0), 0
+            for value, ordered, w in zip(values, columns, (40, 35, 25)):
+                if value is None:
+                    continue
+                # Equal values share their mean percentile. Missing observations have no weight.
+                rank = Decimal(bisect_left(ordered, value) + bisect_right(ordered, value) - 1) / 2
+                points += w * (100 * rank / (len(ordered) - 1) if len(ordered) > 1 else Decimal(100))
+                weight += w
+            row["quality_tie_breaker"] = points / weight if weight else None
+        tied.sort(key=lambda x: x["quality_tie_breaker"] if x["quality_tie_breaker"] is not None else -1,
+                  reverse=True)
+        for i, row in zip(slots, tied):
+            rows[i] = row
+
+
 def build_recommendations(repository, store, *, as_of, expected_session=None, verified_close_at=None,
                           max_candidates=5, price_refresh_ready=True, actionable=False,
                           fallback_price_session=None, actionable_focus=None):
@@ -332,6 +431,7 @@ def build_recommendations(repository, store, *, as_of, expected_session=None, ve
                 focus_order.append(item["symbol"])
 
     rows = []
+    quality_sources = {}
     symbol_context: dict[str, tuple[object, set[str], date | None]] = {}
     for security, financial, bundle in financial_universe(repository, store, as_of=as_of):
         cursor = store.latest("dart_cursor", security.symbol, as_of=as_of)
@@ -407,6 +507,16 @@ def build_recommendations(repository, store, *, as_of, expected_session=None, ve
                 tie_breaker=meta.get("tie_breaker"), liquidity_tier=meta.get("liquidity_tier"),
                 in_cooldown=meta.get("in_cooldown", False),
             )
+            if row["action_decision"] == "BUY_RECOMMENDATION":
+                signal = meta.get("chart_signal") or _chart_signal(bars)
+                if signal:
+                    row["chart_signal"] = signal
+                    if _chart_caution(signal):
+                        row.update(action_decision="WATCH", label=LABELS["WATCH"])
+                        row["reasons"].append(CHART_HOLD)
+                        row["warnings"].append(CHART_HOLD)
+            if financial.financial_score == 100:
+                quality_sources[security.symbol] = financial, bundle
         else:
             row = evaluate_unified(financial, news, price, provenance_current=current)
         row["source_input_ids"] = sorted(set(inputs))
@@ -426,6 +536,7 @@ def build_recommendations(repository, store, *, as_of, expected_session=None, ve
             -(r.get("tie_breaker") or Decimal("0")),
             r["symbol"],
         ))
+        _rank_quality_ties(rows, quality_sources, focus_meta, store, as_of, max_candidates)
     else:
         rows.sort(key=lambda r: (priority[r["action_decision"]], -(r["total_score"] or Decimal("0")),
                                 -(r["financial_score"] or Decimal("0")), r["symbol"]))
@@ -436,32 +547,12 @@ def build_recommendations(repository, store, *, as_of, expected_session=None, ve
             cursor, risk_urls, news_date = symbol_context[row["symbol"]]
             row["news_reference_date"] = news_date
             row.update(_candidate_evidence_context(store, row["symbol"], as_of=as_of, cursor=cursor, risk_urls=risk_urls))
-            meta = focus_meta.get(row["symbol"], {})
-            if meta.get("chart_signal"):
-                row["chart_signal"] = meta["chart_signal"]
-            else:
-                sel_bars = repository.bars_for(row["symbol"], as_of=as_of)
-                if len(sel_bars) >= 61:
-                    try:
-                        from .chart_analysis import compute_full_chart_analysis
-                        ca = compute_full_chart_analysis(sel_bars)
-                        tp = ca["trade_plan"]
-                        primary = (ca.get("patterns") or {}).get("primary")
-                        row["chart_signal"] = {
-                            "grade": tp["grade"],
-                            "grade_label": tp["grade_label"],
-                            "reasons": tp["reasons"],
-                            "annotations": tp["annotations"],
-                            "breakout_price": tp["breakout_price"],
-                            "support_price": tp["support_price"],
-                            "stop_loss": tp["stop_loss"],
-                            "primary_pattern": (
-                                {"code": primary["code"], "name_ko": primary["name_ko"], "status": primary["status"]}
-                                if primary else None
-                            ),
-                        }
-                    except ValueError:
-                        pass
+            if row["action_decision"] == "WATCH" and not row.get("chart_signal"):
+                signal = focus_meta.get(row["symbol"], {}).get("chart_signal")
+                if not signal:
+                    signal = _chart_signal(repository.bars_for(row["symbol"], as_of=as_of))
+                if signal:
+                    row["chart_signal"] = signal
     financial_targets = [r for r in rows if r.get("financial_score") is not None and r["financial_score"] >= 70
                          and r["action_decision"] not in {"EXCLUDED", "NOT_APPLICABLE"}]
     pending_targets = sorted((r for r in financial_targets if r["action_decision"] == "VERIFY_PENDING"),
@@ -714,3 +805,141 @@ def render_recommendations(report):
             lines.append('재무 원문: ' + row['financial_source_url'])
     lines.append("최근 뉴스와 지정 위험 검색은 Naver 색인 범위 · 전체 과거 기사 검토를 뜻하지 않음 · 한도/미해소 악재는 확인 대기 · 자동 주문 및 기존 모의계좌 연동 없음")
     return "\n".join(lines)
+
+
+def _points(value):
+    if value is None:
+        return "확인 불가"
+    return f"{format(Decimal(str(value)).normalize(), 'f')}점"
+
+
+def _user_news(row):
+    warnings = row.get("warnings") or []
+    if any("뉴스 미수집" in w for w in warnings):
+        if str(row.get("news_score")) in ("50", "50.0"):
+            return "미수집(기본 50점)"
+        return _points(row.get("news_score")) + "(미수집)"
+    score = _points(row.get("news_score"))
+    if row.get("recent_news_complete"):
+        return score
+    if (row.get("recent_headlines") or row.get("news_reference_date")
+            or any("스냅샷" in w or "일부 수집" in w for w in warnings)):
+        return score + "(일부 수집)"
+    return score + "(수집 여부 미확인)"
+
+
+def _user_checks(row):
+    notes = []
+    for warning in row.get("warnings") or []:
+        text = warning.removeprefix("⚠️ 확인 필요: ").strip()
+        if text == CHART_HOLD:
+            notes.append(text)
+        elif text.startswith("미해소 위험 사건"):
+            notes.append("미해소 위험 사건 확인 필요")
+        elif text.startswith(("DART 공시", "음수 FCF", "회전율 이력")):
+            notes.append(text)
+        else:
+            for label in _RISK_CATEGORY_LABELS.values():
+                if text.startswith(label):
+                    notes.append(text.replace(label, label.split("(")[0]).replace("기사/공시", "자료"))
+                    break
+    for advisory in row.get("advisories") or []:
+        if advisory in _ADVISORY_LABELS:
+            notes.append(_ADVISORY_LABELS[advisory])
+    if row.get("action_decision") == "WATCH" and CHART_HOLD not in notes:
+        reasons = {"PRICE_SETUP_UNAVAILABLE": "가격 조건 미충족", "LIQUIDITY_LOW": "거래대금 부족",
+                   "FINANCIAL_SCORE_BELOW_THRESHOLD": "재무 기준 미달",
+                   "TOTAL_SCORE_BELOW_THRESHOLD": "총점 기준 미달", CHART_HOLD: CHART_HOLD}
+        notes.extend(reasons[k] for k in row.get("reasons", []) if k in reasons)
+    return list(dict.fromkeys(notes))
+
+
+def _user_chart(row):
+    chart = row.get("chart_signal") or {}
+    labels = {"ENTRY_READY": "🟢 진입 검토", "WAIT_BREAKOUT": "🟡 돌파 대기",
+              "WAIT_PULLBACK": "🟠 과열로 조정 대기"}
+    label = "🔴 차트 주의" if _chart_caution(chart) else labels.get(chart.get("grade"))
+    parts = [label or chart.get("grade_label") or "차트 확인 불가"]
+    for field, title in (("breakout_price", "돌파"), ("support_price", "지지")):
+        if chart.get(field) is not None:
+            parts.append(f"{title} 기준 {Decimal(str(chart[field])):,.0f}원")
+    return " · ".join(parts)
+
+
+def render_user_recommendations(report):
+    """One display block per saved candidate. Internal routing data stays out of the body."""
+    rows = report["candidates"]
+    lines = [f"📊 장기투자 후보 {len(rows)}종목 | {_format_kst(report['as_of'])}"]
+    price_day = report.get("expected_price_session")
+    required = (report.get("research_windows") or {}).get("end")
+    news_days = {r.get("news_reference_date") for r in rows}
+    news_day = next(iter(news_days)) if len(news_days) == 1 else None
+    if price_day and price_day == news_day:
+        basis = f"시세·뉴스 기준 {price_day}"
+    else:
+        basis = f"시세 기준 {price_day or '확인 불가'}"
+        if rows:
+            basis += f" · 뉴스 기준 {news_day or ('종목별 표시' if len(news_days) > 1 else '확인 불가')}"
+    comparison = report.get("candidate_comparison")
+    changes = (comparison or {}).get("changes", {})
+    new = {r["symbol"] for r in rows if changes.get(r["symbol"], {}).get("new")}
+    if comparison is not None:
+        basis += f" · 직전 보고서 대비 신규 {len(new)}종목"
+    lines.append(basis)
+    if report.get("price_session_basis") == "LATEST_AVAILABLE_SESSION":
+        lines.append("⚠️ 최신 일봉이 미발행되어 직전 확보 시세를 사용했습니다.")
+    if news_day and required and news_day < required:
+        lines.append(f"⚠️ 뉴스가 {required} 기준으로 갱신되지 않았습니다.")
+    if not rows:
+        lines.append("현재 추천·관찰 기준을 충족한 종목이 없습니다.")
+        if (report.get("decision_counts") or {}).get("VERIFY_PENDING"):
+            lines.append("자료 확인이 끝나지 않은 종목은 보류했습니다.")
+    else:
+        buys = sum(r["action_decision"] == "BUY_RECOMMENDATION" for r in rows)
+        if buys == len(rows):
+            lines.append("모두 다음 거래일 조건부 매수 추천입니다.")
+        elif not buys:
+            lines.append("모두 관찰 종목입니다. 매수 추천은 없습니다.")
+        else:
+            lines.append(f"다음 거래일 조건부 매수 추천 {buys}종목 · 관찰 {len(rows)-buys}종목")
+        incomplete = sum(not r.get("risk_history_complete") for r in rows)
+        all_zero = all(r.get("risk_penalty") is not None and Decimal(str(r["risk_penalty"])) == 0
+                       for r in rows)
+        if all_zero and incomplete == len(rows):
+            lines.append("⚠️ 전 종목 위험 감점은 0점이지만, 3년 위험 이력 조사는 끝나지 않았습니다.")
+        elif not incomplete:
+            lines.append("전 종목 3년 위험 이력 조사 완료" + (" · 위험 감점 없음" if all_zero else ""))
+        else:
+            lines.append(f"⚠️ 3년 위험 이력 조사 미완료 {incomplete}종목")
+        if any("일부 수집" in _user_news(r) for r in rows):
+            lines.append("‘일부 수집’은 최근 90일 뉴스 전체를 확인하지 못했다는 뜻입니다.")
+
+        for rank, row in enumerate(rows, 1):
+            name = f"{rank}. {row['name']} ({row['symbol']})"
+            if row["symbol"] in new:
+                name += " · 신규"
+            if 0 < buys < len(rows):
+                name += " · " + ("조건부 매수 추천" if row["action_decision"] == "BUY_RECOMMENDATION" else "관찰")
+            scores = (f"총점 {_points(row.get('total_score'))} | 재무 {_points(row.get('financial_score'))}"
+                      f" · 뉴스 {_user_news(row)}")
+            if len(news_days) > 1:
+                day = row.get("news_reference_date")
+                scores += f" · 뉴스 기준 {day or '확인 불가'}"
+                if day and required and day < required:
+                    scores += "(미갱신)"
+            if not all_zero:
+                scores += f" · 위험 감점 {_points(row.get('risk_penalty'))}"
+            notes = _user_checks(row)
+            if 0 < incomplete < len(rows) and not row.get("risk_history_complete"):
+                notes.append("3년 위험 이력 조사 미완료")
+            detail = _user_chart(row)
+            if notes:
+                detail += " | 확인할 점 " + " · ".join(notes)
+            lines.extend(["", f"{name} · {scores}", "   " + detail])
+        if buys:
+            lines.extend(["", "다음 거래일 시세·유동성을 다시 확인하세요. 종가가 20일선을 이탈하거나 새 악재·정정·취소가 확인되면 추천은 무효입니다."])
+    lines.append("이 보고서는 실제 주문을 실행하지 않습니다.")
+    body = "\n".join(lines)
+    if any(marker in body for marker in ("UR-", "쿨다운", "뉴스 조회 횟수", "MEDIA:")):
+        raise ValueError("Internal metadata in user report")
+    return body

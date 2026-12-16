@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from stock_assistant.dart_research import DartResearchCollector
 from stock_assistant.financial_research import evaluate_financial
@@ -21,7 +21,9 @@ from stock_assistant.research_repository import ReadOnlyResearchRepository
 from stock_assistant.research_workflow import collect_targeted_news, import_reviews as real_import_reviews, review_queue, market_session
 from stock_assistant.research_calendar import ExistingTokenCalendarClient
 from stock_assistant.providers.http import JsonResponse
-from stock_assistant.unified_research import build_recommendations, evaluate_unified, price_review, render_recommendations
+from stock_assistant.unified_research import (
+    build_recommendations, evaluate_unified, price_review, render_recommendations, render_user_recommendations,
+)
 from tests.helpers import make_bars
 from tests.test_dart_research import FakeDart, url
 from tests.test_financial_research import history
@@ -184,6 +186,63 @@ class IntegratedResearchTests(unittest.TestCase):
         self.data_path = Path(self.temp.name) / "research.sqlite3"
         self.store = ResearchData(self.data_path, source_database=self.source)
         DartResearchCollector(self.reader, self.store, FakeDart(), clock=lambda: AS_OF, sleeper=lambda _: None).run()
+
+    def test_user_body_is_single_pass_and_honest_about_collection_and_risk(self):
+        report = build_recommendations(self.reader, self.store, as_of=AS_OF, actionable=True,
+                                       actionable_focus={}, expected_session=date(2026, 9, 19))
+        report["candidate_comparison"] = {"changes": {"005930": {"new": True}}}
+        report["refresh_stages"] = {"archive": {"actual_calls": 33}}
+        row = report["candidates"][0]
+        row.update(in_cooldown=True, chart_signal={"grade": "WAIT_BREAKOUT", "breakout_price": "70000",
+                                                   "support_price": "60000"})
+        self.assertIn("뉴스 미수집(기본 50점)", render_user_recommendations(report))
+        row.update(news_reference_date="2026-09-19", warnings=["뉴스 최근 100건 스냅샷 기준(90일 전체 미도달)",
+                                                              "⚠️ 확인 필요: DART 공시 7일 이상 미갱신"])
+        text = render_user_recommendations(report)
+        self.assertRegex(text, r"^📊 장기투자 후보 1종목 \| \d{4}-\d\d-\d\d \d\d:\d\d KST")
+        self.assertIn("시세·뉴스 기준 2026-09-19 · 직전 보고서 대비 신규 1종목", text)
+        self.assertIn("전 종목 위험 감점은 0점이지만, 3년 위험 이력 조사는 끝나지 않았습니다.", text)
+        self.assertEqual(text.count(row["name"]), 1)
+        self.assertEqual(text.count("005930"), 1)
+        self.assertIn("(005930) · 신규 · 총점 85점 | 재무 100점 · 뉴스 50점(일부 수집)", text)
+        self.assertIn("돌파 대기 · 돌파 기준 70,000원 · 지지 기준 60,000원 | 확인할 점 DART 공시", text)
+        self.assertTrue(text.endswith("이 보고서는 실제 주문을 실행하지 않습니다."))
+        for internal in ("UR-", "쿨다운", "33회", "조회", "스냅샷", "WAIT_BREAKOUT"):
+            self.assertNotIn(internal, text)
+        row.update(risk_history_complete=True, risk_penalty="5", recent_news_complete=True,
+                   news_reference_date="2026-09-18", warnings=[])
+        text = render_user_recommendations(report)
+        self.assertIn("위험 감점 5점", text)
+        self.assertIn("3년 위험 이력 조사 완료", text)
+        self.assertIn("뉴스가 2026-09-19 기준으로 갱신되지 않았습니다", text)
+        for misleading in ("위험 감점은 0점", "일부 수집", "확인할 점", "시세·뉴스 기준"):
+            self.assertNotIn(misleading, text)
+
+    def test_refresh_unified_delivery_json_keeps_empty_report_id_out_of_text(self):
+        report = {"report_id": "UR-" + "c" * 24, "as_of": AS_OF.isoformat(), "candidates": [],
+                  "expected_price_session": "2026-09-19", "decision_counts": {"VERIFY_PENDING": 1}}
+        args = ["refresh-unified", "--database", str(self.source), "--research-database", str(self.data_path),
+                "--usage-database", str(self.source.with_name("usage.sqlite3")), "--api-key-file", "dummy",
+                "--client-id-file", "dummy", "--client-secret-file", "dummy", "--toss-client-id-file", "dummy",
+                "--toss-client-secret-file", "dummy", "--actionable", "--format"]
+        outputs = {}
+        with (patch("stock_assistant.unified_cycle.refresh_unified", return_value=report),
+              patch("stock_assistant.research_cli._credential", return_value="fixture"),
+              patch("stock_assistant.unified_cycle.shared_calendar")):
+            for fmt in ("delivery-json", "text", "json"):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(args + [fmt]), 0)
+                outputs[fmt] = out.getvalue()
+        self.assertEqual(json.loads(outputs["json"]), report)
+        self.assertEqual(outputs["text"], render_recommendations(report) + "\n")
+        self.assertIn(report["report_id"], outputs["text"])
+        self.assertEqual(len(outputs["delivery-json"].splitlines()), 1)
+        payload = json.loads(outputs["delivery-json"])
+        self.assertEqual(payload, {"report_id": report["report_id"], "text": render_user_recommendations(report)})
+        self.assertIn("후보 0종목", payload["text"])
+        self.assertIn("보류", payload["text"])
+        self.assertNotIn("UR-", payload["text"])
+        self.assertNotIn("VERIFY_PENDING", payload["text"])
 
     def reviewed_coverage(self):
         archive = {"symbol": "005930", "start": "2023-09-19", "end": "2026-09-19", "evidence": [],

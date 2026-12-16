@@ -8,6 +8,42 @@ from stock_assistant.identifiers import is_korean_security_symbol
 CONTRACT = "UNIFIED_RESEARCH_V1"
 RISK_CATEGORIES = {"MANAGEMENT", "DILUTION", "BUSINESS_DAMAGE"}
 RISK_TAGS = ("경영·감사(", "희석(", "사업 훼손(")
+TREND_WINDOW = 60
+REBOUND_TREND_WINDOW = 20
+ROTATION_DAYS = 20
+TREND_EXIT = "MA60_TREND_BREAK"
+REBOUND_TREND_EXIT = "MA20_TREND_BREAK"
+ROTATION_EXIT = "REBALANCE_WATCH_ROTATION"
+EXIT_REVIEWS = {
+    TREND_EXIT: "EXIT_MA60_BREAK", REBOUND_TREND_EXIT: "EXIT_MA20_BREAK",
+    ROTATION_EXIT: "EXIT_REBALANCE_ROTATION",
+}
+
+
+def trend_break(prices, window=TREND_WINDOW):
+    return len(prices) == window and None not in prices and prices[-1] * window < sum(prices)
+
+
+def at_or_above_ma60(prices):
+    return len(prices) == TREND_WINDOW and None not in prices and not trend_break(prices)
+
+
+def rotation_targets(positions, equity, selling, new_buys, limit):
+    slots = limit - len(positions) + len(selling)
+    if new_buys <= slots:
+        return []
+    eligible = []
+    for symbol, position in positions.items():
+        if symbol in selling or position.get("decision") == "BUY_RECOMMENDATION":
+            continue
+        # Only completed exchange sessions strictly after the entry close count.
+        entry = position["entry_date"]
+        if sum(day > entry for day in equity) < ROTATION_DAYS:
+            continue
+        value = decimal_or_none(position.get("market_value"))
+        if value is not None:
+            eligible.append((value / Decimal(position["cost_basis"]), entry, symbol))
+    return [symbol for _, _, symbol in sorted(eligible)[:new_buys - slots]]
 
 
 def decimal_or_none(value):

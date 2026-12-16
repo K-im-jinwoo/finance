@@ -1,4 +1,5 @@
 """Single-account, transactional paper ledger fed by saved UR and official KRX closes."""
+from bisect import bisect_left, bisect_right
 from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -10,7 +11,11 @@ import sqlite3
 from stock_assistant.identifiers import is_korean_security_symbol
 from stock_assistant.research_data import APPLICATION_ID as RESEARCH_DB_ID
 
-from .longterm_rules import CONTRACT, LongTermPolicy, buy_candidates, decimal_or_none, exit_reason
+from .longterm_rules import (
+    CONTRACT, EXIT_REVIEWS, REBOUND_TREND_EXIT, REBOUND_TREND_WINDOW, ROTATION_EXIT,
+    TREND_EXIT, TREND_WINDOW, LongTermPolicy, at_or_above_ma60, buy_candidates,
+    decimal_or_none, exit_reason, rotation_targets, trend_break,
+)
 from .phase_b_db import UNIFIED_ID, instant, readonly_database, research_database_path, stock_database_path, valid_id
 
 
@@ -37,6 +42,16 @@ def _ratio(value, denominator):
 
 def _order_key(order):
     return (order["side"] != "SELL", order["rank"], order["signal_date"], order["id"])
+
+
+def _cancel_stale_buy(order, report_id, risk=None):
+    # Legacy orders without a subsequent evaluation retain their original BUY.
+    latest = order.get("latest_evaluation")
+    if not risk and (latest is None or latest.get("decision") == "BUY_RECOMMENDATION"):
+        return False
+    order.update(status="CANCELLED", cancellation_report_id=report_id,
+                 reason="CANCELLED_BY_RISK_OR_EXCLUSION" if risk else "STALE_SIGNAL_NO_LONGER_BUY")
+    return True
 
 
 class LongTermAccounts:
@@ -161,6 +176,20 @@ class LongTermAccounts:
             "rank": rank, "status": "PENDING", "reason": reason, "signal_reason": reason,
         })
 
+    def _request_exit(self, state, position, report_id, day, at, reason):
+        existing = next((o for o in reversed(state["orders"]) if o["symbol"] == position["symbol"]
+                         and o["side"] == "SELL" and o["status"] in {"PENDING", "DEFER"}), None)
+        if existing:
+            # Higher priority evidence must not postpone an already scheduled sale.
+            priority = {ROTATION_EXIT: 1, REBOUND_TREND_EXIT: 2, TREND_EXIT: 2}
+            if priority.get(reason, 3) > priority.get(existing["signal_reason"], 3):
+                existing.update(signal_reason=reason, reason=reason)
+            reason = existing["signal_reason"]
+        else:
+            self._queue(state, position, "SELL", report_id, day, at, reason)
+        position["review_status"] = EXIT_REVIEWS.get(reason, reason)
+        return existing is None
+
     def _apply_report(self, state, report, signal_date, observed, *, queued_at=None):
         report_id = report["report_id"]
         positions = state["positions"]
@@ -180,23 +209,23 @@ class LongTermAccounts:
             reason = risks.get(symbol)
             position = positions.get(symbol)
             review = "REVIEW_REQUIRED" if decision in {None, "VERIFY_PENDING"} else "HOLD_NO_EXIT_TRIGGER"
-            if reason:
-                if position is not None and ("SELL", symbol) not in pending:
-                    self._queue(state, position, "SELL", report_id, signal_date, queued_at, reason)
-                    actions.append({"symbol": symbol, "action": "SELL_QUEUED", "reason": reason})
-                if ("BUY", symbol) in pending:
-                    pending["BUY", symbol].update(status="CANCELLED", reason="CANCELLED_BY_RISK_OR_EXCLUSION",
-                                                   cancellation_report_id=report_id)
-                    actions.append({"symbol": symbol, "action": "BUY_CANCELLED", "reason": reason})
             latest = {"latest_report_id": report_id if decision is not None else None, "decision": decision,
                       "review_status": reason or review}
             if entry := pending.get(("BUY", symbol)):
                 entry["latest_evaluation"] = latest
+                if _cancel_stale_buy(entry, report_id, reason):
+                    actions.append({"symbol": symbol, "action": "BUY_CANCELLED", "reason": reason or entry["reason"]})
             if position is not None:
                 position.update(latest)
-                if not reason and decision != "BUY_RECOMMENDATION":
+                if reason:
+                    if self._request_exit(state, position, report_id, signal_date, queued_at, reason):
+                        actions.append({"symbol": symbol, "action": "SELL_QUEUED", "reason": reason})
+                elif sell := pending.get(("SELL", symbol)):
+                    position["review_status"] = EXIT_REVIEWS.get(sell["signal_reason"], sell["signal_reason"])
+                elif decision != "BUY_RECOMMENDATION":
                     actions.append({"symbol": symbol, "action": review})
         recommendation = None
+        new_buys = 0
         for index, row in enumerate(candidates, 1):
             rank = row.get("rank")
             if type(rank) is not int or rank < 1:
@@ -205,9 +234,12 @@ class LongTermAccounts:
             recommendation = recommendation or {"symbol": symbol, "name": row.get("name") or symbol, "rank": rank}
             if risks[symbol]:
                 action = "RISK_BLOCKED"
+            elif evaluations[symbol].get("action_decision") != "BUY_RECOMMENDATION":
+                continue
             elif symbol in positions:
-                existing_exit = pending.get(("SELL", symbol))
-                positions[symbol]["review_status"] = existing_exit["signal_reason"] if existing_exit else "MAINTAIN"
+                if ("SELL", symbol) in pending:
+                    continue
+                positions[symbol]["review_status"] = "MAINTAIN"
                 action = "MAINTAIN"
             elif ("BUY", symbol) in pending:
                 action = "PENDING_MAINTAIN"
@@ -215,8 +247,16 @@ class LongTermAccounts:
                 action = "PAUSED"
             else:
                 self._queue(state, row, "BUY", report_id, signal_date, queued_at, "BUY_RECOMMENDATION", rank)
+                new_buys += 1
                 action = "BUY_QUEUED"
             actions.append({"symbol": symbol, "action": action})
+        if new_buys:
+            selling = {o["symbol"] for o in state["orders"]
+                       if o["side"] == "SELL" and o["status"] in {"PENDING", "DEFER"}}
+            for symbol in rotation_targets(positions, state["equity"], selling, new_buys, POLICY.max_positions):
+                self._request_exit(state, positions[symbol], report_id, signal_date, queued_at, ROTATION_EXIT)
+                actions = [a for a in actions if a["symbol"] != symbol]
+                actions.append({"symbol": symbol, "action": "SELL_QUEUED", "reason": ROTATION_EXIT})
         state["reports"][report_id] = {"report_id": report_id, "as_of": report["as_of"],
                                        "observed_at": observed.isoformat(), "signal_date": signal_date,
                                        "mode": report.get("mode"), "recommendation": recommendation, "actions": actions}
@@ -279,13 +319,15 @@ class LongTermAccounts:
         return Decimal(state["cash"]) + sum(price * position["quantity"]
                                             for price, position in zip(prices, state["positions"].values()))
 
-    def _settle(self, state, day, close_at, closes):
+    def _settle(self, state, day, close_at, closes, window=(), prev_window=(), *, check_trend=True):
         orders = sorted((order for order in state["orders"] if order["status"] in {"PENDING", "DEFER"}
                          and order["signal_date"] < day and instant(order["queued_at"]) <= close_at), key=_order_key)
         for order in orders:
             symbol = order["symbol"]
             side = order["side"]
             price = closes.get((day, symbol))
+            if side == "BUY" and _cancel_stale_buy(order, next(reversed(state["reports"]), order["report_id"])):
+                continue
             if side == "BUY" and self._status_at(state, close_at) == "PAUSED":
                 order.update(status="DEFER", reason="ACCOUNT_PAUSED")
             elif price is None:
@@ -305,11 +347,35 @@ class LongTermAccounts:
                 if reason:
                     order.update(status="DEFER", reason=reason)
                 else:
-                    self._fill(state, order, day, close_at, price, quantity)
+                    prices = [closes.get((session, symbol)) for session in window]
+                    self._fill(state, order, day, close_at, price, quantity, ma60_armed=at_or_above_ma60(prices))
         self._mark(state, day, close_at, closes)
+        if not check_trend:
+            return
+        for symbol, position in state["positions"].items():
+            if day <= position["entry_date"]:
+                continue
+            if position.get("ma60_armed") is None:
+                previous = [closes.get((session, symbol)) for session in prev_window]
+                position["ma60_armed"] = at_or_above_ma60(previous)
+            prices = [closes.get((session, symbol)) for session in window]
+            if position["ma60_armed"]:
+                if not trend_break(prices):
+                    continue
+                reason = TREND_EXIT
+            elif at_or_above_ma60(prices):
+                # Recovery permanently switches this holding to MA60 protection.
+                position["ma60_armed"] = True
+                continue
+            elif trend_break(prices[-REBOUND_TREND_WINDOW:], REBOUND_TREND_WINDOW):
+                reason = REBOUND_TREND_EXIT
+            else:
+                continue
+            report_id = position.get("latest_report_id") or position["entry_report_id"]
+            self._request_exit(state, position, report_id, day, close_at, reason)
 
     @staticmethod
-    def _fill(state, order, day, close_at, price, quantity):
+    def _fill(state, order, day, close_at, price, quantity, *, ma60_armed=False):
         cash = Decimal(state["cash"])
         symbol = order["symbol"]
         amount = price * quantity
@@ -321,6 +387,7 @@ class LongTermAccounts:
             state["positions"][symbol] = {
                 "symbol": symbol, "name": order["name"], "quantity": quantity, "entry_date": day,
                 "entry_price": str(price), "cost_basis": str(cost), "entry_report_id": order["report_id"],
+                "ma60_armed": ma60_armed,
                 "latest_report_id": order["report_id"], "decision": "BUY_RECOMMENDATION", "review_status": "MAINTAIN",
                 **order.get("latest_evaluation", {}),
             }
@@ -375,23 +442,44 @@ class LongTermAccounts:
             if state is None or now < instant(state["updated_at"]):
                 raise ValueError("account is unavailable at that time")
             created = instant(state["created_at"])
+            # Expire legacy WATCH orders even before the next close or a renewed BUY.
+            latest_id = next(reversed(state["reports"]), None)
+            for order in state["orders"]:
+                if order["side"] == "BUY" and order["status"] in {"PENDING", "DEFER"}:
+                    _cancel_stale_buy(order, latest_id or order["report_id"])
             with self._research() as research, readonly_database(self.stock_path) as stock:
                 reports = [item for item in self._reports(research, now, start=state["created_at"])
                            if (item[0] > created or item[0] == created and item[1] > state["initial_row"])
                            and item[-1]["report_id"] not in state["reports"]]
                 # Booked fills fix earlier sessions. Retry unsettled closes on or after the last booked session.
-                sessions = self._sessions(research, stock, state["last_fill_date"] or _day(created), now)
-                sessions = {day: close for day, close in sessions.items() if day > _day(created)}
+                start = state["last_fill_date"] or _day(created)
+                # Bound the usual OHLCV scan, but never substitute calendar days for sessions.
+                lookback = (date.fromisoformat(start) - timedelta(days=2 * TREND_WINDOW + 1)).isoformat()
+                calendar = self._sessions(research, stock, lookback, now)
+                if sum(d < start for d in calendar) < TREND_WINDOW and stock.execute(
+                    "SELECT 1 FROM ohlcv WHERE trade_date < ? LIMIT 1", (lookback,)
+                ).fetchone():
+                    calendar = self._sessions(research, stock, date.min.isoformat(), now)
+                days = sorted(calendar)
+                sessions = {d: calendar[d] for d in days if d >= start and d > _day(created)}
                 symbols = {order["symbol"] for order in state["orders"] if order["status"] in {"PENDING", "DEFER"}}
                 symbols.update(state["positions"])
                 for _, _, _, report in reports:
                     symbols.update(row["symbol"] for row in buy_candidates(report, POLICY.max_positions))
-                closes = self._closes(stock, now, sessions, symbols) if sessions else {}
+                closes = {}
+                if sessions:
+                    first = max(0, bisect_left(days, min(sessions)) - TREND_WINDOW)
+                    closes = self._closes(stock, now, {d: calendar[d] for d in days[first:]}, symbols)
+            last_mark = max(state["equity"], default="")
             events = [(close, 0, day) for day, close in sessions.items()]
             events.extend((observed, key, (signal_date, report)) for observed, key, signal_date, report in reports)
             for at, key, event in sorted(events, key=lambda item: item[:2]):
                 if key == 0:
-                    self._settle(state, event, at, closes)
+                    # Replaying old marks must not introduce retroactive exits on upgrade.
+                    end = bisect_right(days, event)
+                    window = days[max(0, end - TREND_WINDOW):end]
+                    prev_window = days[max(0, end - 1 - TREND_WINDOW):end - 1]
+                    self._settle(state, event, at, closes, window, prev_window, check_trend=event >= last_mark)
                 elif event[1]["report_id"] not in state["reports"]:
                     self._apply_report(state, event[1], event[0], at)
             state["updated_at"] = now.isoformat()

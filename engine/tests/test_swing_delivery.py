@@ -292,6 +292,6 @@ printf 'swing:%s\\n' "$4" >> "$SWING_TEST_LOG"
                 self.assertEqual(result.stdout, '')
             self.assertEqual(log.read_text(encoding='utf-8').splitlines(), [
                 'swing:check',
-                'swing:check', 'refresh-daily', 'refresh-swing', 'swing:daily', '{"daily":true}',
+                'swing:check', 'refresh-daily', 'refresh-swing', 'swing:daily', '{"daily":true}', 'evaluate-swing',
                 'swing:check', 'evaluate-swing', 'swing:weekly', '{"weekly":true}',
             ])

@@ -65,3 +65,9 @@ else
     --database "$database" --research-database "$research")
 fi
 printf '%s\n' "$report" | deliver "$mode"
+if [ "$mode" = daily ]; then
+  docker compose --env-file "$env_file" -f "$project_root/deploy/compose.yaml" \
+    --profile candidate exec -T stock-assistant python -m stock_assistant.research_cli evaluate-swing \
+    --database "$database" --research-database "$research" >/dev/null || \
+    echo 'STOCK_SWING status=DAILY_PERF_EVAL_WARN' >&2
+fi

@@ -18,9 +18,12 @@ type CompletedTrade = ListedSymbol & {
   entry_at: string; exit_at: string; buy_quantity: number; average_buy_price: Amount; average_sell_price: Amount
   fees: Amount; tax: Amount; realized_pnl: Amount
 }
+export type DailyEquityPoint = {
+  date: string; data_source: string; realized_pnl_net: Amount; initial_capital?: Amount; ending_equity?: Amount
+  return_pct: Amount; drawdown_pct?: Amount; completed_trades: number; wins: number; losses: number
+}
 export type RecentCumulative = {
-  days: { date: string; data_source: string; realized_pnl_net: Amount; return_pct: Amount
-    completed_trades: number; wins: number; losses: number }[]
+  days: DailyEquityPoint[]
   total_net_pnl: Amount; total_return_pct: Amount; completed_trades: number
   wins: number; losses: number; sessions_counted: number; source_mixed: boolean
 }
@@ -54,6 +57,7 @@ export type DaytradeReport = {
 }
 export type DaytradeData = {
   recent_cumulative?: RecentCumulative
+  daily_equity?: DailyEquityPoint[]
   present: boolean; sample_available: boolean; report: DaytradeReport | null; markdown?: string | null
   reason?: string; live_settings?: PublicSettings
 }
@@ -139,6 +143,18 @@ export function symbolLabel(names: Record<string, string>, code?: string | null,
 
 export function newest<T extends Dated>(rows: T[]) {
   return [...rows].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+}
+
+export function dailyEquityPoints(days: readonly DailyEquityPoint[]): ChartPoint[] {
+  let peak: number | null = days.length ? finite(days[0].initial_capital) : null
+  return days.map(day => {
+    const capital = finite(day.initial_capital)
+    const pnl = finite(day.realized_pnl_net)
+    const equity = finite(day.ending_equity) ?? (capital !== null && pnl !== null ? capital + pnl : null)
+    if (equity !== null) peak = Math.max(peak ?? equity, equity)
+    const drawdown = finite(day.drawdown_pct) ?? (equity === null || !peak || peak <= 0 ? null : (equity - peak) * 100 / peak)
+    return { time: day.date + 'T15:30:00+09:00', equity, drawdown }
+  })
 }
 
 export function equityPoints(marks: Mark[], initialCapital: Amount): ChartPoint[] {

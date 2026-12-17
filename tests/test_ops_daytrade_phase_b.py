@@ -128,6 +128,10 @@ class OpsDaytradeTests(unittest.TestCase):
         summary = daytrade.read_daytrade_session(self.root, "2026-11-22", summary=True)
         recent = summary["recent_cumulative"]
         self.assertEqual(full["recent_cumulative"], recent)
+        self.assertNotIn("daily_equity", summary)
+        self.assertEqual([d["date"] for d in full["daily_equity"]],
+                         [f"2026-11-{i}" for i in range(11, 23) if i != 20])
+        self.assertTrue(all(d["ending_equity"] == "10000000" and d["drawdown_pct"] == "0" for d in full["daily_equity"]))
         self.assertEqual(recent["sessions_counted"], 10)
         self.assertTrue(recent["source_mixed"])
         self.assertEqual([d["date"] for d in recent["days"]],

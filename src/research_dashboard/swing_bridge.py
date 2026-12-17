@@ -50,7 +50,7 @@ def get_swing_report(root, report_id):
         return result
     report = result["report"]
     safe = scalar_fields(report, "report_id contract policy_version as_of price_session status reason "
-                                "orders_enabled news_checked_count")
+                                "orders_enabled news_checked_count news_unchecked_count")
     if report.get("mode") in REPORT_MODES:
         safe["mode"] = report["mode"]
     safe["candidates"] = [_safe_candidate(row) for row in dict_list(report.get("candidates"))]
@@ -115,7 +115,7 @@ def _tracks_curve(record):
 def _returns(record, close):
     ratio = close / record.entry_price
     fee = (record.round_trip_cost_bps or Decimal(0)) / 10_000
-    return (ratio - 1).quantize(_RETURN_PRECISION), (ratio * (1 - fee) - 1).quantize(_RETURN_PRECISION)
+    return (ratio - 1).quantize(_RETURN_PRECISION), (ratio - 1 - fee).quantize(_RETURN_PRECISION)
 
 
 def _daily_curve(record, history):
@@ -156,6 +156,7 @@ def _enrich_records(repository, records):
             "name": names.get(record.symbol), "latest_close": close, "latest_close_date": close_date,
             "current_gross_return": gross, "current_net_return": net, "elapsed_trading_days": elapsed,
             "strategy_label": _strategy_label(record.strategy),
+            "price_source": bar["source"] if bar else None,
             "daily_curve": _daily_curve(record, histories.get(record.symbol, ())) if _tracks_curve(record) else [],
         }))
     return enriched

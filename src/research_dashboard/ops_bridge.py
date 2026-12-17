@@ -9,6 +9,7 @@ import re
 
 # Use the dashboard's canonical engine bootstrap when only src is on PYTHONPATH.
 from .daytrade_bridge import daytrade_state_path, read_public_settings
+from .longterm_ledger import LongTermAccounts
 
 from stock_assistant.identifiers import is_korean_security_symbol
 from stock_assistant.models import Decision, ScreeningResult, ThesisCard, ThesisStatus, to_json_value
@@ -347,6 +348,10 @@ def _symbol_names(root, symbols):
 def get_ops_overview(root, status, *, now=None):
     now = datetime.now(timezone.utc) if now is None else now
     holdings = _holdings(root, now)
+    try:
+        account = LongTermAccounts(root).overview()
+    except (*STATE_ERRORS, AttributeError, IndexError):
+        account = {"status": "UNAVAILABLE", "position_count": None}
     news = _news_budget(root, now)
     daytrade = _daytrade_status(root, now)
     verification = _verification_summary(status)
@@ -357,10 +362,14 @@ def get_ops_overview(root, status, *, now=None):
         symbols.add(financial["symbol"])
     symbol_names = _symbol_names(root, symbols)
     holdings["symbol_names"] = {symbol: name for symbol, name in symbol_names.items() if symbol in holding_symbols}
-    present = holdings["present"] or news["present"] or daytrade["present"] or verification.get("present") is not False
+    present = (holdings["present"] or news["present"] or daytrade["present"]
+               or account["status"] in {"RUNNING", "PAUSED"} or verification.get("present") is not False)
     return {
         **({"present": True} if present else absent("OPS_SOURCES_UNAVAILABLE")),
         "holdings": holdings,
+        "holdings_count": len(holdings["positions"]) if holdings["present"] else None,
+        "longterm_position_count": account["position_count"],
+        "longterm_status": account["status"],
         "symbol_names": symbol_names,
         "news_budget": news,
         "daytrade": daytrade,

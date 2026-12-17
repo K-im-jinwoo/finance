@@ -14,8 +14,10 @@ export type Capabilities = {
 export type PollInterval = 5 | 30 | 0
 
 const errors: Record<string, string> = {
-  LOCAL_SESSION_REQUIRED: '로컬 세션이 없거나 만료됐습니다. 페이지를 다시 열어 주세요.',
-  SESSION_AND_SAME_ORIGIN_REQUIRED: '세션과 요청 출처를 확인할 수 없습니다. 페이지를 다시 열어 주세요.',
+  LOCAL_SESSION_REQUIRED: '접속이 만료됐습니다. 대시보드를 다시 열어 주세요.',
+  SESSION_AND_SAME_ORIGIN_REQUIRED: '접속을 확인할 수 없습니다. 대시보드를 다시 열고 저장된 내역을 확인해 주세요.',
+  NETWORK: '연결이 끊겨 결과를 확인할 수 없습니다. 인터넷 연결을 확인하고 새로고침해 주세요.',
+  RESPONSE: '받은 자료를 읽을 수 없습니다. 잠시 후 새로고침해 주세요.',
   LONGTERM_LEDGER_UNAVAILABLE: '장기 모의계좌 원장을 읽을 수 없습니다.',
   LONGTERM_SOURCE_UNAVAILABLE: '장기 모의계좌 원장 또는 입력 자료를 열 수 없습니다.',
   NOT_FOUND: '요청한 기록을 찾을 수 없습니다.',
@@ -30,17 +32,23 @@ const errors: Record<string, string> = {
 
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly code: string) {
-    super(errors[code] ?? '요청을 완료하지 못했습니다. 서버 상태를 확인한 뒤 새로고침해 주세요.')
+    super(errors[code] ?? '요청을 완료하지 못했습니다. 잠시 후 새로고침해 주세요.')
     this.name = 'ApiError'
   }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!path.startsWith('/api/')) throw new Error('대시보드 API 경로가 올바르지 않습니다.')
-  const response = await fetch(path, { credentials: 'same-origin', ...init })
+  const response = await fetch(path, { credentials: 'same-origin', ...init }).catch(error => {
+    if (init?.signal?.aborted) throw error
+    throw new ApiError(0, 'NETWORK')
+  })
   const payload = await response.json().catch(() => null)
-  if (!response.ok) throw new ApiError(response.status, String(payload?.error ?? ''))
-  if (payload === null) throw new Error('서버 응답을 읽을 수 없습니다.')
+  if (!response.ok) {
+    const session = response.status === 401 || response.status === 403
+    throw new ApiError(response.status, String(payload?.error ?? (session ? 'LOCAL_SESSION_REQUIRED' : '')))
+  }
+  if (payload === null) throw new ApiError(response.status, 'RESPONSE')
   return payload as T
 }
 
@@ -81,14 +89,6 @@ export function PollProvider({ children, defaultInterval }: { children: ReactNod
   }, [])
   const onSuccess = useCallback(() => setCheckedAt(new Date().toISOString()), [])
 
-  useEffect(() => {
-    if (interval === 0) return
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden') refresh()
-    }, interval * 1000)
-    return () => window.clearInterval(timer)
-  }, [interval, refresh])
-
   const value = useMemo(() => ({ interval, setInterval, refresh, subscribe, onSuccess, checkedAt }),
     [interval, refresh, subscribe, onSuccess, checkedAt])
   return <PollContext.Provider value={value}>{children}</PollContext.Provider>
@@ -106,30 +106,52 @@ export function useRefresh(): Listener {
 
 type Resource<T> = { data: T | undefined; error: string | null; loading: boolean }
 
-export function useResource<T>(path: string | null): Resource<T> {
-  const { subscribe, onSuccess } = usePolling()
+export function useResource<T>(path: string | null, options: { immutable?: boolean } = {}): Resource<T> {
+  const { subscribe, onSuccess, interval } = usePolling()
+  const immutable = options.immutable ?? /^\/api\/(?:research|swing)\/reports\/(?!latest(?:$|\?))[^/?]+(?:\?.*)?$/.test(path ?? '')
   const [state, setState] = useState<{ path: string; value: Resource<T> } | null>(null)
+  const schedule = useRef<Listener | null>(null)
+  const delay = useRef(interval)
+
+  // Change the cadence without aborting or duplicating an in-flight request.
+  useEffect(() => {
+    delay.current = interval
+    schedule.current?.()
+  }, [interval])
 
   useEffect(() => {
     if (path === null) return
     const controller = new AbortController()
+    let timer: number | undefined
     let running = false
     let queued = false
+    let loaded = false
+    function planNext() {
+      window.clearTimeout(timer)
+      if (running || controller.signal.aborted || !delay.current || (immutable && loaded)) return
+      timer = window.setTimeout(() => {
+        if (document.visibilityState === 'hidden') planNext()
+        else void refresh()
+      }, delay.current * 1000)
+    }
     const refresh = async () => {
       if (controller.signal.aborted) return
       if (running) {
-        queued = true
+        queued = true // Only an explicit refresh can queue work.
         return
       }
+      window.clearTimeout(timer)
       running = true
       try {
         const data = await getJson<T>(path, controller.signal)
         if (controller.signal.aborted) return
+        loaded = true
         setState({ path, value: { data, error: null, loading: false } })
         if (path !== '/api/capabilities') onSuccess()
       } catch (error) {
         if (controller.signal.aborted) return
-        const message = error instanceof ApiError ? error.message : '대시보드 서버에 연결할 수 없습니다. 서버 상태를 확인해 주세요.'
+        loaded = false
+        const message = error instanceof ApiError ? error.message : errors.NETWORK
         setState(previous => ({ path, value: {
           data: previous?.path === path ? previous.value.data : undefined, error: message, loading: false,
         } }))
@@ -138,13 +160,19 @@ export function useResource<T>(path: string | null): Resource<T> {
         if (queued) {
           queued = false
           void refresh()
-        }
+        } else planNext()
       }
     }
+    schedule.current = planNext
     const unsubscribe = subscribe(refresh)
     void refresh()
-    return () => { unsubscribe(); controller.abort() }
-  }, [path, subscribe, onSuccess])
+    return () => {
+      schedule.current = null
+      window.clearTimeout(timer)
+      unsubscribe()
+      controller.abort()
+    }
+  }, [path, subscribe, onSuccess, immutable])
 
   return state?.path === path ? state.value : { data: undefined, error: null, loading: path !== null }
 }

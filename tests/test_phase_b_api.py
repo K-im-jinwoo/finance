@@ -1,4 +1,5 @@
 """Offline HTTP contract for new read-only Phase B endpoints."""
+import gzip
 import http.client
 import json
 from pathlib import Path
@@ -55,6 +56,29 @@ class PhaseBApiTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_json_gzip_negotiation_and_exact_size_boundary(self):
+        for size, encoding, compressed in (
+            (2048, "gzip", False), (2049, "br, GZip;q=0.8", True),
+            (4096, "gzip;q=0, *;q=1", False), (4096, "br", False),
+            (4096, "gzip;q=invalid", False), (4096, "*", True),
+        ):
+            payload = {"text": "x" * (size - len(json.dumps({"text": ""})))}
+            with self.subTest(encoding=encoding), patch("research_dashboard.server.list_research_reports",
+                                                       return_value=payload):
+                conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                try:
+                    conn.request("GET", "/api/research/reports",
+                                 headers={"Cookie": self.cookie, "Accept-Encoding": encoding})
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.assertEqual(response.getheader("Content-Encoding"), "gzip" if compressed else None)
+                    self.assertEqual(int(response.getheader("Content-Length")), len(body))
+                    if size > 2048:
+                        self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
+                    self.assertEqual(json.loads(gzip.decompress(body) if compressed else body), payload)
+                finally:
+                    conn.close()
+
     def test_phase_b_endpoints_require_session_and_preserve_guards(self):
         for path in ("/api/research/reports", "/api/research/reports/UR-0123456789abcdef01234567",
                      "/api/research/chart/005930?report_id=UR-0123456789abcdef01234567",
@@ -80,6 +104,8 @@ class PhaseBApiTests(unittest.TestCase):
             "/api/research/reports/UR-%2e%2e%2fsecret",
             "/api/research/chart/005930?report_id=UR-1&report_id=UR-2",
             "/api/performance?report_id=../../private",
+            "/api/daytrade/report?summary=1&summary=0",
+            "/api/daytrade/report?summary=2",
             "/api/daytrade/report?date=../../private",
             "/api/daytrade/report?date=2026-02-30",
         ):

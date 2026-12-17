@@ -55,6 +55,9 @@ class ResearchSwingBridgeTests(unittest.TestCase):
                 "symbol": SYMBOL,
                 "name": "fixture issuer",
                 "action_decision": "WATCH",
+                "recent_news_complete": False, "risk_history_complete": True,
+                "news_reference_date": SESSION.isoformat(),
+                "chart_signal": {"grade": "A", "secret": "private-credential"},
                 "financial_score": "84.5",
                 "news_score": "65",
                 "risk_penalty": "5",
@@ -78,6 +81,8 @@ class ResearchSwingBridgeTests(unittest.TestCase):
                 "symbol": "000660", "name": "excluded issuer", "action_decision": "EXCLUDED",
             }],
             "decision_counts": {"WATCH": 1, "EXCLUDED": 1},
+            "candidate_comparison": {"changes": {SYMBOL: {"new": False, "previous_decision": "WATCH",
+                                                           "secret": "private-credential"}}},
             "unknown_report_field": "private-credential",
             "mode": "SYNTHETIC" if report_id == UR else "MALFORMED_MODE",
         }
@@ -162,6 +167,12 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         self.assertEqual([item["action_decision"] for item in report["evaluations"]], ["WATCH", "EXCLUDED"])
         self.assertEqual(report["mode"], "SYNTHETIC")
         candidate = report["candidates"][0]
+        self.assertEqual(report["candidate_comparison"]["changes"][SYMBOL],
+                         {"new": False, "previous_decision": "WATCH"})
+        self.assertEqual(candidate["chart_signal"], {"grade": "A"})
+        self.assertIs(candidate["recent_news_complete"], False)
+        self.assertIs(candidate["risk_history_complete"], True)
+        self.assertEqual(candidate["news_reference_date"], SESSION.isoformat())
         self.assertEqual(candidate["financial_score"], "84.5")
         self.assertEqual(candidate["financial_breakdown"]["profit"]["points"], 8)
         self.assertEqual(candidate["price"]["entry_conditions"], ["stored entry condition"])
@@ -300,6 +311,7 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         research.publish_swing_report(SESSION, {
             "report_id": SW, "contract": SWING_POLICY, "policy_version": SWING_POLICY,
             "as_of": AS_OF.isoformat(), "price_session": SESSION.isoformat(),
+            "news_unchecked_count": 3,
             "market_breadth": breadth | {"secret": "private"}, "candidates": [candidate],
             "tracks": [
                 {"id": "FLOW", "label": "수급", "description": "설명", "secret": "private",
@@ -310,6 +322,7 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         }, observed_at=AS_OF)
         report = get_swing_report(self.root, SW)["report"]
         self.assertEqual(report["market_breadth"], breadth)
+        self.assertEqual((report["price_session"], report["news_unchecked_count"]), (SESSION.isoformat(), 3))
         row = report["candidates"][0]
         self.assertEqual({key: row[key] for key in fields}, fields)
         self.assertEqual(row["strategy_tracks"], ["FLOW", "LEADER"])
@@ -340,9 +353,9 @@ class ResearchSwingBridgeTests(unittest.TestCase):
             {"trade_date": bar.trade_date.isoformat(), "close": str(bar.close), "gross_return": gross,
              "net_return": net, "sma20": sma, "above_sma20": above}
             for bar, gross, net, sma, above in (
-                (bars[19], "0.190000", "0.186430", "109.5", True),
-                (bars[20], "0.200000", "0.196400", "110.5", True),
-                (bars[21], "-0.100000", "-0.102700", "109.95", False),
+                (bars[19], "0.190000", "0.187000", "109.5", True),
+                (bars[20], "0.200000", "0.197000", "110.5", True),
+                (bars[21], "-0.100000", "-0.103000", "109.95", False),
             )
         ]
         for key in ((SW, 3), (SW, 5), (UR, 3)):
@@ -410,7 +423,7 @@ class ResearchSwingBridgeTests(unittest.TestCase):
             "name", "latest_close", "latest_close_date", "current_gross_return", "current_net_return", "elapsed_trading_days",
         )}, {
             "name": "검증 반도체", "latest_close": "103", "latest_close_date": latest.trade_date.isoformat(),
-            "current_gross_return": "0.030000", "current_net_return": "0.026910", "elapsed_trading_days": 2,
+            "current_gross_return": "0.030000", "current_net_return": "0.027000", "elapsed_trading_days": 2,
         })
         pending = records[SW, SYMBOL, 3]
         self.assertEqual(pending["daily_curve"], [])
@@ -425,6 +438,8 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         self.assertIsNone(records[UR, SYMBOL, 5]["elapsed_trading_days"])
         fixture = records[SW, "035420", 5]
         self.assertEqual([point["close"] for point in fixture["daily_curve"]], ["101", "103"])
+        self.assertEqual(current["price_source"], "KRX_OPEN_API")
+        self.assertEqual(fixture["price_source"], "SYNTHETIC_FIXTURE")
         self.assertEqual(fixture["latest_close_date"], later.trade_date.isoformat())
         self.assertEqual(fixture["current_net_return"], fixture["current_gross_return"])
         self.assertEqual(fixture["elapsed_trading_days"], 2)
@@ -437,7 +452,7 @@ class ResearchSwingBridgeTests(unittest.TestCase):
         result = get_performance(self.root, SW)
         self.assertEqual(result["records"], [to_json_value(record) | dict.fromkeys((
             "name", "latest_close", "latest_close_date", "current_gross_return", "current_net_return", "elapsed_trading_days",
-        )) | {"strategy_label": "TEST_SETUP", "daily_curve": []}])
+        )) | {"strategy_label": "TEST_SETUP", "daily_curve": [], "price_source": None}])
 
     def test_legacy_source_report_is_read_without_unified_database_and_returns_safe_candidate_fields(self):
         stock = StockRepository(self.stock_path)

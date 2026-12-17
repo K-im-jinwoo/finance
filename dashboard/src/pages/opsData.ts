@@ -48,6 +48,9 @@ export type OpsVerification = VerificationStatus & {
 }
 export type OpsData = Presence & {
   holdings?: Holdings
+  holdings_count?: number | null
+  longterm_position_count?: number | null
+  longterm_status?: string
   symbol_names?: SymbolNames
   news_budget?: NewsBudget
   daytrade?: DaemonSummary

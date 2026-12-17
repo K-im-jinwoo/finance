@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import re
 import secrets
@@ -83,6 +84,16 @@ def single_query_value(query, name):
     return values[0] if values else None
 
 
+def accepts_gzip(headers):
+    allowed = {}
+    for item in ",".join(headers.get_all("Accept-Encoding", [])).lower().split(","):
+        encoding, _, params = item.strip().partition(";")
+        if encoding.strip() in {"gzip", "*"}:
+            match = re.fullmatch(r"\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)", params)
+            allowed[encoding.strip()] = ";" not in item or bool(match and float(match[1]) > 0)
+    return allowed.get("gzip", allowed.get("*", False))
+
+
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, root: Path, port=8765, hermes_live=False, direct_market=False, allow_open_fills=False, *, synthetic=False):
         self.root = root
@@ -133,6 +144,11 @@ class Handler(BaseHTTPRequestHandler):
         body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if content_type.startswith("application/json") and len(body) > 2048:
+            self.send_header("Vary", "Accept-Encoding")
+            if accepts_gzip(self.headers):
+                body = gzip.compress(body, compresslevel=6, mtime=0)
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -249,8 +265,11 @@ class Handler(BaseHTTPRequestHandler):
             return list_daytrade_sessions(root)
         if path == "/api/daytrade/report":
             date = single_query_value(query, "date")
+            summary = single_query_value(query, "summary")
+            if summary not in (None, "0", "1"):
+                raise ValueError("invalid summary")
             if date is not None:
-                return read_daytrade_session(root, date)
+                return read_daytrade_session(root, date, summary=summary == "1")
         return None
 
     def latest_daytrade_report(self):
@@ -276,10 +295,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/daytrade/report":
                 try:
+                    if single_query_value(query, "summary") == "1":
+                        # A read-only summary uses its own SQLite snapshot, never the full report lock.
+                        latest = getattr(self.server, "daytrade_latest", None)
+                        if latest is not None and not latest.is_dir():
+                            return self.response(200, {"present": False, "report": None,
+                                                       "reason": "DAYTRADE_SESSION_UNAVAILABLE"})
+                        result = read_daytrade_report(latest.resolve(strict=True) if latest else self.server.root,
+                                                      dated=latest is not None, summary=True)
+                        return self.response(200, result)
                     with self.server.daytrade_lock:
                         result = self.latest_daytrade_report()
                     return self.response(200, result)
-                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                except (OSError, ValueError, TypeError, LookupError, ArithmeticError, AttributeError, sqlite3.Error):
                     return self.response(503, {"error":"DAYTRADE_REPORT_UNAVAILABLE"})
             if self.read_only:
                 return self.response(404, {"error": "NOT_FOUND"})

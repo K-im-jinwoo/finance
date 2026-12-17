@@ -46,7 +46,7 @@ it('redirects Hermes and hides local actions and experiments on the integrated r
   expect(screen.queryByText('읽기 전용', { selector: '.badge' })).toBeNull()
   expect(location.pathname).toBe('/longterm')
   expect(within(screen.getByRole('navigation', { name: '대시보드 메뉴' })).getAllByRole('link')).toHaveLength(6)
-  expect(screen.queryByRole('button', { name: '일시중지' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '매수 중지' })).toBeNull()
   expect(screen.queryByRole('button', { name: '원장 갱신' })).toBeNull()
   expect(api.mock.calls.some(([path]) => path.startsWith('/api/experiments'))).toBe(false)
 })
@@ -64,12 +64,12 @@ it('shows risk and missing-price context, links the entry report chart, and post
   const api = serve(false)
   window.history.replaceState(null, '', '/longterm')
   render(<App />)
-  expect(await screen.findByText('검토 필요')).toBeTruthy()
+  expect((await screen.findAllByText('검토 필요'))[0]).toBeTruthy()
   expect(screen.getByText('종가 누락 1종목')).toBeTruthy()
   expect(screen.getByText('리스크 청산 대기 1건')).toBeTruthy()
   const link = within(screen.getByRole('table', { name: '보유 종목' })).getByRole('link', { name: /합성 반도체/ })
   expect(link.getAttribute('href')).toBe('/research?report=' + id + '&symbol=005930')
-  fireEvent.click(await screen.findByRole('button', { name: '일시중지' }))
+  fireEvent.click(await screen.findByRole('button', { name: '매수 중지' }))
   await waitFor(() => expect(api.mock.calls.some(([path, init]) => path === '/api/longterm/account/pause' && init?.method === 'POST')).toBe(true))
 })
 
@@ -118,14 +118,14 @@ it('discloses older fills and audit reports and names symbols from the ledger', 
   const history = await screen.findByRole('region', { name: '체결·청산 이력' })
   const audit = screen.getByRole('region', { name: '리서치 반영 이력' })
   for (const region of [history, audit]) {
-    expect(within(region).getAllByRole('row')).toHaveLength(11)
+    expect(within(region).getAllByRole('row')).toHaveLength(region === audit ? 6 : 11)
     fireEvent.click(within(region).getByRole('button', { name: '전체 보기 (11건)' }))
     expect(within(region).getAllByRole('row')).toHaveLength(12)
     fireEvent.click(within(region).getByRole('button', { name: '접기' }))
-    expect(within(region).getAllByRole('row')).toHaveLength(11)
+    expect(within(region).getAllByRole('row')).toHaveLength(region === audit ? 6 : 11)
   }
   const latest = within(audit).getAllByRole('row')[1]
-  expect(latest.textContent).toContain('261120')
+  expect(latest.textContent).toContain('11월 20일')
   fireEvent.click(within(latest).getByText('판정 4건'))
   for (const name of ['합성 반도체 (005930)', '합성 검색 (035420)', '합성 메모리 (000660)', '합성 자동차 (000270)']) {
     expect(within(latest).getByText(name)).toBeTruthy()
@@ -133,7 +133,7 @@ it('discloses older fills and audit reports and names symbols from the ledger', 
 })
 
 it.each([
-  ['RUNNING', '일시중지', '일시중지 중…'], ['PAUSED', '재개', '재개 중…'],
+  ['RUNNING', '매수 중지', '매수 중지 중…'], ['PAUSED', '매수 재개', '매수 재개 중…'],
   ['RUNNING', '원장 갱신', '원장 갱신 중…'], ['NO_ACCOUNT', '계좌 시작', '계좌 생성 중…'],
 ])('shows busy feedback for %s / %s', async (status, label, busyLabel) => {
   let resolve!: (response: Response) => void
@@ -145,4 +145,37 @@ it.each([
   expect((screen.getByRole('button', { name: busyLabel }) as HTMLButtonElement).disabled).toBe(true)
   resolve(Response.json(account))
   await waitFor(() => expect(screen.queryByRole('button', { name: busyLabel })).toBeNull())
+})
+
+it('separates the defense, evaluation, pending and executed exit, and stale buy cancellation', async () => {
+  serve(true, { ...account, status: 'PAUSED', trend_exit_count: 1, risk_exit_count: 0, cancelled_buy_count: 2,
+    positions: [{ ...account.positions[0], ma60_armed: false, held_sessions: 19, review_status: 'EXIT_MA20_BREAK', decision: 'WATCH' }],
+    pending: [{ ...account.pending[0], signal_reason: 'MA20_TREND_BREAK', reason: 'MA20_TREND_BREAK' }],
+    orders: ['WATCH', 'VERIFY_PENDING'].map((decision, id) => ({ ...account.pending[0], id, side: 'BUY', status: 'CANCELLED',
+      reason: 'STALE_SIGNAL_NO_LONGER_BUY', latest_evaluation: { decision } })),
+    trades: [{ ...account.pending[0], trade_date: '2026-11-14', signal_reason: 'MA60_TREND_BREAK', price: '99000', quantity: 10 }],
+  })
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  const table = await screen.findByRole('table', { name: '보유 종목' })
+  expect(table.closest('.table-sticky-col')).toBeTruthy()
+  for (const text of ['반등형 20일선 방어', '19거래일 보유', '보고서 · 관찰', '20일선 이탈(반등) · 매도 대기']) {
+    expect(table.textContent).toContain(text)
+    expect(document.querySelector('.mobile-cards')?.textContent).toContain(text)
+  }
+  expect(screen.getByText('보유 관리와 매도는 계속됩니다.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('link', { name: '최근 취소 2' }))
+  expect(document.querySelector('details#recent-cancellations[open]')).toBeTruthy()
+  expect(screen.getByText('관찰 전환으로 자동 취소')).toBeTruthy()
+  expect(screen.getByText('매수 추천 해제로 자동 취소')).toBeTruthy()
+  const history = screen.getByRole('table', { name: '체결·청산 이력' })
+  expect(history.textContent).toContain('60일선 이탈')
+  expect(history.textContent).toContain('2026-11-13')
+})
+
+it('does not treat a missing intermediate valuation as a one-day return', async () => {
+  serve(true, { ...account, equity: ['100', null, '120'].map((total_assets, i) => ({ date: '2026-11-1' + i, total_assets })) })
+  window.history.replaceState(null, '', '/longterm')
+  render(<App />)
+  expect((await screen.findByText('1거래일')).parentElement?.textContent).toContain('—')
 })

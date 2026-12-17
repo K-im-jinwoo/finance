@@ -4,7 +4,7 @@ import { AppLink } from '../components/AppLink'
 import { Badge, Empty, Panel, Pnl, ResourceState, Skeleton, Table } from '../components/ui'
 import { compactDate, finite, kst, money, monthDay, numeric, percent } from '../utils/formatters'
 import { evidenceText, labelForCode } from '../utils/labels'
-import type { DaemonSummary, Holdings, NewsBudget, OpsData, OpsVerification, SymbolNames } from './opsData'
+import type { DaemonSummary, NewsBudget, OpsData, OpsVerification, SymbolNames } from './opsData'
 
 const labels: Record<string, string> = {
   DRAFT: '초안', APPROVED: '승인', ACTIVE: '유효', REVIEW_REQUIRED: '재검토 필요', INVALIDATED: '무효화',
@@ -12,7 +12,7 @@ const labels: Record<string, string> = {
   PARTIAL_PROFIT_REVIEW: '일부 익절 검토', HOLD_REMAINDER_WITH_INVALIDATION: '잔여분 무효화 조건 관리',
   DO_NOT_AVERAGE_DOWN_WITHOUT_REVALIDATION: '재검증 전 추가 매수 보류',
   HOLD_WITH_REVIEW_CONDITIONS: '확인 조건을 지켜보며 보유', NEW_BUY_HOLD: '신규 매수 보류',
-  UNKNOWN: '확인 불가', READY: '대기 해제', ACTIVE_COOLDOWN: '쿨다운 중', COOLDOWN: '쿨다운 중',
+  UNKNOWN: '확인 불가', READY: '대기 해제', ACTIVE_COOLDOWN: '다음 수집까지 대기', COOLDOWN: '다음 수집까지 대기',
   WAITING: '대기 중', BLOCKED: '차단', AVAILABLE: '사용 가능', HALTED: '일시 중지',
 }
 
@@ -40,23 +40,47 @@ function symbolLabel(symbol: string, names: SymbolNames) {
   return name ? name + ' ' + symbol : symbol
 }
 
-function Portfolio({ value, names }: { value?: Holdings; names: SymbolNames }) {
+const reviewReasons: Record<string, string> = {
+  THESIS_UNAVAILABLE: '등록된 투자 논리가 없습니다.',
+  THESIS_REVIEW_REQUIRED: '기존 투자 논리를 먼저 다시 확인해 주세요.',
+  SCREENING_UNAVAILABLE: '저장된 종목 평가가 없습니다.',
+  PRICE_UNAVAILABLE: '평가에 필요한 가격이 없습니다.',
+  REVIEW_INPUT_UNAVAILABLE: '보유 검토에 필요한 자료가 부족합니다.',
+}
+
+function Portfolio({ data, names }: { data: OpsData; names: SymbolNames }) {
+  const value = data.holdings
+  const count = data.holdings_count ?? (value?.present ? value.positions?.length : undefined)
   return <Panel title="보유 현황">
+    <div className="cluster">
+      <strong>장기 모의계좌 보유 {data.longterm_status === 'NO_ACCOUNT' ? '계좌 미생성'
+        : data.longterm_position_count == null ? '자료 없음' : numeric(data.longterm_position_count, '종목')}</strong>
+      <AppLink className="action-link" href="/longterm">장기 계좌 보기</AppLink>
+    </div>
+    <h3>별도 등록 보유 내역 {count == null ? '자료 없음' : numeric(count, '종목')}</h3>
     {!value?.present
-      ? <Empty>{unavailableReason(value?.reason, '확인할 수 있는 로컬 보유 자료가 없습니다.')}</Empty>
+      ? <Empty>{unavailableReason(value?.reason, '등록 내역을 불러오지 못했습니다. 잠시 후 다시 확인해 주세요.')}</Empty>
       : <>
 
-        {value.positions?.length ? <Table label="브로커 합산 보유" columns={['종목', '합산 수량', '가중평균 취득가', '브로커']}>
+        {value.positions?.length ? <>
+          <ul className="mobile-cards reason-list">
+            {value.positions.map(row => <li key={row.symbol}>
+              <strong>{symbolLabel(row.symbol, names)}</strong>
+              <p>{numeric(row.quantity, '주')} · 평균 취득가 {money(row.average_price)}</p>
+              <p className="muted">{row.brokers.join(' · ') || '증권사 미등록'}</p>
+            </li>)}
+          </ul>
+          <Table className="desktop-table" stickyFirstColumn label="증권사 합산 보유" columns={['종목', '합산 수량', '가중평균 취득가', '증권사']}>
           {value.positions.map(row => <tr key={row.symbol}><th scope="row">{symbolLabel(row.symbol, names)}</th>
             <td className="mono">{numeric(row.quantity, '주')}</td><td className="mono">{money(row.average_price)}</td>
-            <td>{row.brokers.join(' · ') || '확인 불가'}</td></tr>)}
-        </Table> : <Empty>등록된 보유 종목 0개</Empty>}
-        {!!value.items?.length && <details><summary>브로커별 원본 보유 ({value.items.length}건)</summary>
-          <Table label="브로커별 원본 보유" columns={['브로커', '종목', '수량', '평균 취득가', '취득일']}>
+            <td>{row.brokers.join(' · ') || '증권사 미등록'}</td></tr>)}
+        </Table></> : null}
+        {!!value.items?.length && <details><summary>증권사별 원본 보유 ({value.items.length}건)</summary>
+          <Table stickyFirstColumn label="증권사별 원본 보유" columns={['증권사', '종목', '수량', '평균 취득가', '취득일']}>
             {value.items.map(row => <tr key={row.broker + ':' + row.symbol}>
               <th scope="row">{row.broker}</th><td>{symbolLabel(row.symbol, names)}</td>
               <td className="mono">{numeric(row.quantity, '주')}</td><td className="mono">{money(row.average_price)}</td>
-              <td className="mono">{row.acquired_on ?? '확인 불가'}</td></tr>)}
+              <td className="mono">{row.acquired_on ?? '취득일 미등록'}</td></tr>)}
           </Table>
         </details>}
         {!!value.theses?.length && <section className="stack">
@@ -79,7 +103,7 @@ function Portfolio({ value, names }: { value?: Holdings; names: SymbolNames }) {
                 {row.return_rate != null && <Pnl value={portfolioReturn(row.return_rate)} format={percent} />}
                 {row.price_date && <span className="muted">가격 기준 {row.price_date}</span>}
               </div>
-              {row.present === false && <p className="muted">{unavailableReason(row.reason, '저장된 가격·투자 논리·판정 근거가 부족합니다.')}</p>}
+              {row.present === false && <p className="muted">{reviewReasons[row.reason ?? ''] ?? '보유 검토에 필요한 자료가 부족합니다.'}</p>}
               {row.actions?.length ? <p>{row.actions.map(statusLabel).join(' · ')}</p> : null}
               {row.reasons?.length ? <p className="muted">{row.reasons.map(reason => evidenceText(reason)).join(' · ')}</p> : null}
               {row.additional_checks?.length ? <details><summary>추가 확인</summary>
@@ -100,7 +124,7 @@ function BudgetGauge({ id, label, used, limit }: {
   return <div className="stack ops-gauge">
     <div className="section-header">
       <label htmlFor={limitKnown && usageKnown ? id : undefined}>{label} 한도</label>
-      <strong className="amount">{numeric(limit, '회')}</strong>
+      <strong className="amount">{limit == null ? '한도 미설정' : numeric(limit, '회')}</strong>
     </div>
     {usageKnown && <p className="muted">사용량 <span className="amount">{numeric(used, '회')}</span></p>}
     {limitKnown && usageKnown && <progress id={id} max={limit} value={Math.min(limit, used)} />}
@@ -114,7 +138,7 @@ function NewsUsage({ value }: { value?: NewsBudget }) {
     (value?.monthly_used != null && value.monthly_limit != null && value.monthly_limit > 0 ? value.monthly_used >= value.monthly_limit : null)
   return <Panel title="뉴스 수집 한도">
     {(!value?.present || (value.daily_used == null && value.monthly_used == null)) &&
-      <div><Badge>사용량 확인 불가</Badge></div>}
+      <div><Badge>사용량 기록 없음</Badge></div>}
     {(value?.present || value?.daily_limit != null || value?.monthly_limit != null) && <>
       <BudgetGauge id="daily-news-budget" label="일" used={value.daily_used} limit={value.daily_limit} />
       <BudgetGauge id="monthly-news-budget" label="월" used={value.monthly_used} limit={value.monthly_limit} />
@@ -122,15 +146,16 @@ function NewsUsage({ value }: { value?: NewsBudget }) {
     {value?.present && (dayBlocked || monthBlocked || value.provider_halted) && <div className="cluster">
       {dayBlocked && <Badge tone="warn">일 한도 도달</Badge>}
       {monthBlocked && <Badge tone="warn">월 한도 도달</Badge>}
-      {value.provider_halted && <Badge tone="warn">제공자 차단 있음</Badge>}
+      {value.provider_halted && <Badge tone="warn">뉴스 제공처에서 수집 중단</Badge>}
     </div>}
-    {!!value?.present && !!value.cooldowns && <details><summary>수집 대기 시간</summary>
+    {!!value?.present && value.cooldowns && Object.keys(value.cooldowns).length > 0 && <details><summary>수집 대기 시간</summary>
       <Table label="뉴스 수집 대기 시간" columns={['수집 구분', '상태', '최근 예약', '다음 가능 시각']}>
         {['DEFAULT', 'SWING'].map(scope => {
           const row = value.cooldowns?.[scope]
+          if (!row) return null
           return <tr key={scope}><th scope="row">{labelForCode(scope)}</th>
-            <td>{row?.status === 'READY' ? '수집 가능' : row?.status === 'COOLDOWN' ? '쿨다운 중' : labelForCode(row?.status)}</td>
-            <td className="amount">{kst(row?.last_reserved_at)}</td><td className="amount">{kst(row?.available_at)}</td></tr>
+            <td>{row.status === 'READY' ? '수집 가능' : statusLabel(row.status)}</td>
+            <td className="amount">{row.last_reserved_at ? kst(row.last_reserved_at) : '예약 기록 없음'}</td><td className="amount">{row.available_at ? kst(row.available_at) : '예정 시각 없음'}</td></tr>
         })}
       </Table>
     </details>}
@@ -144,19 +169,23 @@ function Verification({ value }: { value?: OpsVerification }) {
   const lastCheck = monthDay(value?.checked_at_kst)
   const isHistorical = Boolean(lastCheck && compactDate(value?.checked_at_kst) !== compactDate(new Date().toISOString()))
   const warning = /INCOMPLETE|BLOCKED/.test(value?.data_status ?? '')
-  return <Panel title="데이터 수집 현황 및 검산">
-    {!value || value.present === false ? <Empty>{unavailableReason(value?.reason, '저장된 검산 자료가 없습니다.')}</Empty> : <>
+  return <Panel title="자료 수집과 계산 대조">
+    {!value || value.present === false ? <Empty>계산 대조 자료 없음</Empty> : <>
       <div className="cluster">
         {warning ? <Badge tone="warn">{labelForCode(value.data_status)}</Badge>
-          : <strong>{labelForCode(value.data_status, '검산 상태 확인 불가')}</strong>}
-        {lastCheck && <span className="muted">마지막 검산 <time dateTime={value.checked_at_kst}>{lastCheck}</time>
+          : <strong>{labelForCode(value.data_status, '계산 대조 상태 미기록')}</strong>}
+        {lastCheck && <span className="muted">마지막 계산 대조 <time dateTime={value.checked_at_kst}>{lastCheck}</time>
           {isHistorical && ' · 과거 기록'}</span>}
       </div>
       <dl className="data-pairs">
-        <dt>거래소 일봉</dt><dd className="amount">{numeric(ohlcv?.symbols, '종목')} · {numeric(ohlcv?.distinct_dates, '일')}</dd>
-        <dt>일봉 기간</dt><dd className="amount">{ohlcv?.trade_date_range?.every(Boolean) && ohlcv.trade_date_range.length
-          ? ohlcv.trade_date_range.join(' ~ ') : '확인 불가'}</dd>
-        <dt>공시 재무</dt><dd className="amount">{numeric(financial?.symbols, '종목')}</dd>
+        <dt>거래소 일봉</dt><dd>{[
+          ohlcv?.symbols != null && numeric(ohlcv.symbols, '종목'),
+          ohlcv?.distinct_dates != null && numeric(ohlcv.distinct_dates, '일'),
+        ].filter(Boolean).join(' · ') || '일봉 집계 자료 없음'}</dd>
+        {ohlcv?.trade_date_range?.length && ohlcv.trade_date_range.every(Boolean) ? <>
+          <dt>일봉 기간</dt><dd>{ohlcv.trade_date_range.join(' ~ ')}</dd>
+        </> : null}
+        <dt>공시 재무</dt><dd>{financial?.symbols != null ? numeric(financial.symbols, '종목') : '재무 집계 자료 없음'}</dd>
       </dl>
     </>}
   </Panel>
@@ -166,12 +195,12 @@ function DaytradeStatus({ value }: { value?: DaemonSummary }) {
   return <Panel title="단타 자동 수집기" actions={<AppLink className="action-link" href="/daytrade">당일 단타 보기</AppLink>}>
     {!value?.present ? <Empty>{unavailableReason(value?.reason, '저장된 단타 상태가 없습니다.')}</Empty> : <>
       <div className="cluster">
-        <strong className="ops-lead" data-active={value.status === 'OBSERVING'}>{labelForCode(value.status)}</strong>
+        <strong className="ops-lead">{value.status === 'OBSERVING'
+          ? '마지막 수집 당시 모니터링' : labelForCode(value.status, '수집 상태 미기록')}</strong>
         {value.at && <time className="muted" dateTime={value.at}>{kst(value.at)}</time>}
       </div>
       <div><Badge tone={value.entry_blocked === true ? 'warn' : 'unknown'}>
-        {value.entry_blocked == null ? '신규 진입 여부 확인 불가'
-          : yesNo(value.entry_blocked, '신규 진입 차단', '신규 진입 차단 표시 없음')}
+        {value.entry_blocked === true ? '마지막 수집 당시 신규 진입 차단' : '신규 진입 차단 기록 없음'}
       </Badge></div>
       {value.unclosed_positions != null && <p className="muted">미청산 보유 <span className="amount">{numeric(value.unclosed_positions, '종목')}</span></p>}
     </>}
@@ -191,21 +220,22 @@ function SystemDetails({ daytrade, verification, names }: {
       {daytrade?.present && <>
         <h3>단타 수집 기록</h3>
         <dl className="data-pairs">
-          <dt>시세 연결 · 수신 건수</dt><dd className="amount">{numeric(daytrade.active_sockets)} · {numeric(daytrade.ws_frames)}</dd>
-          <dt>오류 기록</dt><dd>{labelForCode(daytrade.error_code, '표시된 오류 없음')}</dd>
-          <dt>알림 상태</dt><dd>{labelForCode(daytrade.notification_status)}</dd>
-          <dt>시세 인증 상태</dt><dd>{labelForCode(daytrade.token_status)}
+          <dt>시세 연결</dt><dd>{daytrade.active_sockets == null ? '연결 기록 없음' : numeric(daytrade.active_sockets, '개')}</dd>
+          <dt>수신 건수</dt><dd>{daytrade.ws_frames == null ? '수신 기록 없음' : numeric(daytrade.ws_frames, '건')}</dd>
+          <dt>오류 기록</dt><dd>{daytrade.error_code ? labelForCode(daytrade.error_code, '오류 유형 미분류') : '표시된 오류 없음'}</dd>
+          <dt>알림 상태</dt><dd>{daytrade.notification_status === 'UNKNOWN' ? '알림 상태 미확인' : labelForCode(daytrade.notification_status, '알림 기록 없음')}</dd>
+          <dt>시세 인증 상태</dt><dd>{daytrade.token_status === 'UNKNOWN' ? '인증 상태 미확인' : labelForCode(daytrade.token_status, '인증 기록 없음')}
             {daytrade.token_valid_until && ' · ' + kst(daytrade.token_valid_until)}</dd>
         </dl>
       </>}
-      {prices?.length ? <Table label="보관 가격 검산" columns={['종목', '자료 기간', '계산 기준일', '독립 계산 일치']}>
+      {prices?.length ? <Table label="보관 가격 계산 대조" columns={['종목', '자료 기간', '계산 기준일', '독립 계산 일치']}>
         {prices.map((entry, index) => <tr key={index}><th scope="row">{symbolLabel(entry.symbol, names)}</th>
           <td className="amount">{entry.start} ~ {entry.end}</td><td>{numeric(entry.calculation_dates_checked, '일')}</td>
           <td>{yesNo(entry.source_features_equal_independent_formulas, '일치', '불일치')}</td></tr>)}
       </Table> : null}
-      {financial && <details><summary>재무 검산 {financial.symbol && symbolLabel(financial.symbol, names)} · {yesNo(financial.all_equal, '일치', '불일치')}</summary>
-        <p className="muted">{kst(financial.observed_at)} · {labelForCode(financial.division)}</p>
-        <Table label="재무 검산 항목" columns={['검산 항목', '일치 여부']}>
+      {financial && <details><summary>재무 계산 대조 {financial.symbol && symbolLabel(financial.symbol, names)} · {yesNo(financial.all_equal, '일치', '불일치')}</summary>
+        <p className="muted">{[financial.observed_at && kst(financial.observed_at), labelForCode(financial.division, '')].filter(Boolean).join(' · ')}</p>
+        <Table label="재무 계산 대조 항목" columns={['계산 대조 항목', '일치 여부']}>
           {Object.entries(financial.checks ?? {}).map(([name, match]) => <tr key={name}>
             <th scope="row">{labelForCode(name, '확인 항목')}</th><td>{yesNo(match, '일치', '불일치')}</td>
           </tr>)}
@@ -219,13 +249,13 @@ export default function Ops() {
   const { data, loading, error } = useResource<OpsData>('/api/ops/overview')
   const names = { ...data?.holdings?.symbol_names, ...data?.symbol_names }
   return <div className="stack page-content ops-page">
-    <header className="page-heading"><h1>운영·포트폴리오</h1></header>
+    <header className="page-heading"><h1>운영 상태</h1></header>
     <ResourceState loading={false} error={error} />
     {loading && <Skeleton label="운영 상태 불러오는 중" />}
     {data && <>
-      {!data.present && <p className="notice">{unavailableReason(data.reason, '조회할 로컬 운영 자료가 없습니다.')}</p>}
+      {!data.present && <p className="notice">{unavailableReason(data.reason, '표시할 운영 기록이 없습니다.')}</p>}
       <DaytradeStatus value={data.daytrade} />
-      <div className="workspace-grid ops-grid"><Portfolio value={data.holdings} names={names} /><NewsUsage value={data.news_budget} /></div>
+      <div className="workspace-grid ops-grid"><Portfolio data={data} names={names} /><NewsUsage value={data.news_budget} /></div>
       <Verification value={data.verification} />
       <SystemDetails daytrade={data.daytrade} verification={data.verification} names={names} />
     </>}

@@ -89,8 +89,8 @@ type Sort = {
   onChange: (column: number) => void
 }
 
-export function Table({ label, columns, children, sort, numericColumns }: {
-  label: string; columns: string[]; children: ReactNode; sort?: Sort; numericColumns?: number[]
+export function Table({ label, columns, children, sort, numericColumns, stickyFirstColumn, className }: {
+  label: string; columns: string[]; children: ReactNode; sort?: Sort; numericColumns?: number[]; stickyFirstColumn?: boolean; className?: string
 }) {
   const rows = numericColumns ? Children.map(children, row => {
     if (!isValidElement<{ children: ReactNode }>(row) || row.type !== 'tr') return row
@@ -99,7 +99,8 @@ export function Table({ label, columns, children, sort, numericColumns }: {
       return cloneElement(cell, { className: [cell.props.className, 'num'].filter(Boolean).join(' ') })
     }))
   }) : children
-  return <div className="table-scroll" role="region" aria-label={label + ' 스크롤 영역'} tabIndex={0}>
+  return <div className={['table-scroll', stickyFirstColumn && 'table-sticky-col', className].filter(Boolean).join(' ')}
+    role="region" aria-label={label + ' 스크롤 영역'} tabIndex={0}>
     <table aria-label={label}>
       <thead>
         <tr>{columns.map((title, index) => {

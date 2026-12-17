@@ -11,6 +11,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / area) for area in ("sr
 
 from oracle_dashboard import OracleDashboardServer
 from research_dashboard.server import DashboardServer
+from stock_assistant.daytrade.daemon import open_or_resume_session
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
 
@@ -47,6 +48,26 @@ class LongTermApiTests(unittest.TestCase):
             return response.status, response.headers, content
         finally:
             conn.close()
+
+    def test_oracle_summary_matches_dated_report(self):
+        day = "2026-11-17"
+        session = open_or_resume_session(self.root / ".runtime/daytrade", day)
+        try:
+            session.on_session(normal_session_verified=True, at=day + "T09:10:00+09:00")
+            root = session.ledger.path.parent.parent
+        finally:
+            session.close()
+        self.start(OracleDashboardServer)
+        if not self.server.daytrade_latest.is_dir():
+            self.server.daytrade_latest = root
+        headers = {"Cookie": self.request("/")[1]["Set-Cookie"].split(";")[0]}
+        for suffix in ("", "&date=" + day):
+            status, _, result = self.request("/api/daytrade/report?summary=1" + suffix, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertTrue(result["present"])
+            self.assertIsNone(result["markdown"])
+            self.assertNotIn("signals", result["report"])
+            self.assertEqual(result["recent_cumulative"]["sessions_counted"], 1)
 
     def test_local_session_initialization_and_controls(self):
         self.start(DashboardServer)

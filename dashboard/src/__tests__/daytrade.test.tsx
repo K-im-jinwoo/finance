@@ -70,8 +70,10 @@ it('renders actual API-shaped values and keeps lazy expansions across refreshes'
   expect(screen.getByText('0.08% (7.7bps)')).toBeTruthy()
   const signalRegion = screen.getByRole('region', { name: '매수·매도·대기 신호' })
   const riskRegion = screen.getByRole('region', { name: '위험·데이터 품질' })
-  expect(within(signalRegion).getAllByRole('listitem')).toHaveLength(30)
-  expect(within(riskRegion).getAllByRole('listitem')).toHaveLength(15)
+  expect(within(signalRegion).getAllByRole('listitem')).toHaveLength(1)
+  expect(within(signalRegion).getByText('×32회')).toBeTruthy()
+  expect(within(riskRegion).getAllByRole('listitem')).toHaveLength(1)
+  expect(within(riskRegion).getByText('×17회')).toBeTruthy()
   expect(screen.queryByRole('table', { name: '감시 종목 제외' })).toBeNull()
   const details = await open(screen.getByText('제외 종목 상세 보기 (1종목)'))
   expect(within(details).getByRole('table').textContent).toContain('SK하이닉스')
@@ -134,11 +136,48 @@ it('loads cumulative realized amounts on demand without counting unavailable ses
     </CapabilitiesProvider>
   </PollProvider>)
   const load = await screen.findByRole('button', { name: '최근 2개 원장 집계' })
-  expect(screen.getByText('최근 최대 5개 거래일 원장의 실현손익을 집계합니다.')).toBeTruthy()
+  expect(screen.getByText('저장된 누적 집계가 없습니다. 최근 최대 5개 거래일 원장의 실현손익을 집계합니다.')).toBeTruthy()
   expect(api.mock.calls.map(([path]) => path)).not.toContain('/api/daytrade/report?date=2026-11-24')
   fireEvent.click(load)
   const table = await screen.findByRole('table', { name: '일자별 단타 성과' })
   expect(within(table).getByText('-1,234원')).toBeTruthy()
   expect(within(table).getByText('원장 확인 불가')).toBeTruthy()
   expect(screen.getByText('2개 중 1개 원장에서 실현손익을 확인했습니다.')).toBeTruthy()
+})
+
+it('shows the carried history, separated live source, all rejections and grouped signals', async () => {
+  const api = setup(true, { present: true, sample_available: false, report: { ...report,
+    profile: 'SYNTHETIC_PAPER_V1', data_source: 'LIVE_RECORDED', sessions: { '2026-11-25': 'OBSERVING' },
+    cost_policy_notice: '매도세 포함', account: { ...report.account, net_pnl: 0 },
+    recent_cumulative: { sessions_counted: 2, source_mixed: true, wins: 2, losses: 1, completed_trades: 3,
+      total_net_pnl: '52000', total_return_pct: '0.52', days: [
+        { date: '2026-11-24', data_source: 'SYNTHETIC', realized_pnl_net: '52000', return_pct: '0.52', completed_trades: 3, wins: 2, losses: 1 },
+        { date: '2026-11-25', data_source: 'LIVE_RECORDED', realized_pnl_net: '0', return_pct: '0', completed_trades: 0, wins: 0, losses: 0 },
+      ] },
+    scan_history: [{ ...report.scan_history[0], selected: [{ symbol: '005930', entry_blocked: true }],
+      rejected_count: 140, rejected_counts: { HIGH_PRICE: 40, OTHER_A: 75, OTHER_B: 25 } }],
+    signals: Array.from({ length: 12 }, (_, i) => ({ ...report.signals[i], symbol: String(Math.floor(i / 2)),
+      reasons: ['MISSING_VOLUME_SPIKE', 'MISSING_BID_DEPTH'] })),
+    decisions: [18, 19, 20].map(n => ({ at: at(n), status: 'SKIPPED', symbol: '005930', reason: 'ENTRY_WINDOW_WARMUP' })),
+  } })
+  expect(await screen.findByText('단타 모의전략 (FC1)')).toBeTruthy()
+  expect(screen.getByText('실시간 시세 기록')).toBeTruthy()
+  expect(screen.getByText('2026-11-25 · 장중 모니터링')).toBeTruthy()
+  expect(screen.getByText('수수료·세금 기준 보기').closest('details')?.open).toBe(false)
+  expect(screen.getByText('기타 미분류 100종목')).toBeTruthy()
+  expect(screen.getByText('가격 상한 초과 40종목')).toBeTruthy()
+  expect(screen.getAllByText('감시 전용').length).toBeGreaterThan(0)
+  expect(screen.getByText('×3회')).toBeTruthy()
+  const signals = within(screen.getByRole('region', { name: '매수·매도·대기 신호' }))
+  expect(signals.getAllByRole('listitem')).toHaveLength(5)
+  expect(signals.getAllByText(/거래량 급증 부족 · 매수 잔량 부족/)).toHaveLength(5)
+  fireEvent.click(signals.getByRole('button', { name: /더보기/ }))
+  expect(signals.getAllByRole('listitem')).toHaveLength(6)
+  const history = screen.getByRole('region', { name: '일자별 누적 성과' })
+  expect(history.textContent).toContain('52,000원')
+  expect(history.textContent).toContain('2승 1패')
+  expect(history.textContent).toContain('서로 다른 시세 출처')
+  await open(screen.getByText('거래일별 실현손익 보기'))
+  expect(within(history).getByText('2026-11-24')).toBeTruthy()
+  expect(api).toHaveBeenCalledTimes(1)
 })

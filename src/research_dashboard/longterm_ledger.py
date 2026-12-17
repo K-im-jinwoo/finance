@@ -503,7 +503,7 @@ class LongTermAccounts:
     def overview(self):
         view = self.account()
         overview = {key: value for key, value in view.items()
-                    if key not in {"positions", "pending", "orders", "fills", "equity", "reports"}}
+                    if key not in {"positions", "pending", "orders", "fills", "trades", "equity", "reports"}}
         if overview["latest_report"]:
             overview["latest_report"] = {key: value for key, value in overview["latest_report"].items()
                                          if key != "actions"}
@@ -513,15 +513,33 @@ class LongTermAccounts:
     def _view(state):
         summary = {"status": "NO_ACCOUNT", "policy": POLICY.snapshot(), "updated_at": None, "created_at": None,
                    "latest_report": None, "position_count": 0, "pending_count": 0, "risk_exit_count": 0,
+                   "pending_sell_count": 0, "trend_exit_count": 0, "rotation_exit_count": 0,
+                   "cancelled_buy_count": 0, "latest_recommendation_action": None,
                    "missing_close_count": 0, "metrics": None}
-        details = {key: [] for key in ("positions", "pending", "orders", "fills", "equity", "reports")}
+        details = {key: [] for key in ("positions", "pending", "orders", "fills", "trades", "equity", "reports")}
         if state is None:
             return {**summary, **details}
-        positions = list(state["positions"].values())
+        days = sorted(state["equity"])
+        positions = [dict(p, held_sessions=len(days) - bisect_right(days, p["entry_date"]),
+                          ma60_armed=p.get("ma60_armed")) for p in state["positions"].values()]
         orders = state["orders"]
         pending = sorted((order for order in orders if order["status"] in {"PENDING", "DEFER"}), key=_order_key)
-        equity = [state["equity"][day] for day in sorted(state["equity"])]
+        exits = [o.get("signal_reason") or o.get("reason") for o in pending if o["side"] == "SELL"]
+        by_id = {o["id"]: o for o in orders}
+        fills = []
+        for fill in state["fills"]:
+            order_id = fill.get("order_id", fill.get("id"))
+            trade = dict(fill, order_id=order_id)
+            if fill["side"] == "SELL":
+                order = by_id.get(order_id, {})
+                trade.update(signal_reason=order.get("signal_reason"), signal_date=order.get("signal_date"))
+            fills.append(trade)
+        equity = [state["equity"][day] for day in days]
         reports = list(reversed(state["reports"].values()))
+        latest = reports[0] if reports else {}
+        symbol = (latest.get("recommendation") or {}).get("symbol")
+        action = next((a["action"] for a in reversed(latest.get("actions", []))
+                       if symbol and a.get("symbol") == symbol), None)
         metrics = equity[-1].copy() if equity else {"date": None, "total_assets": state["cash"], "cash": state["cash"],
                                                     "return": "0", "unrealized_pnl": "0", "realized_pnl": "0",
                                                     "max_drawdown": "0"}
@@ -530,7 +548,11 @@ class LongTermAccounts:
         return {**summary, "status": state["controls"][-1][1], "updated_at": state["updated_at"],
                 "created_at": state["created_at"], "latest_report": reports[0] if reports else None,
                 "position_count": len(positions), "pending_count": len(pending),
-                "risk_exit_count": sum(order["side"] == "SELL" for order in pending),
+                "latest_recommendation_action": action, "pending_sell_count": len(exits),
+                "risk_exit_count": sum(reason in {"EXCLUDED", "RISK_SIGNAL", "RISK_PENALTY"} for reason in exits),
+                "trend_exit_count": sum(reason in {TREND_EXIT, REBOUND_TREND_EXIT} for reason in exits),
+                "rotation_exit_count": exits.count(ROTATION_EXIT),
+                "cancelled_buy_count": sum(o["side"] == "BUY" and o["status"] == "CANCELLED" for o in orders),
                 "missing_close_count": sum(position.get("close_missing", False) for position in positions),
                 "metrics": metrics, "positions": positions, "pending": pending, "orders": orders,
-                "fills": state["fills"], "equity": equity, "reports": reports}
+                "fills": fills, "trades": fills, "equity": equity, "reports": reports}

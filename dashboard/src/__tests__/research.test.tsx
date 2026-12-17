@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PollProvider } from '../api/client'
 import Research from '../pages/Research'
@@ -43,7 +43,7 @@ it('opens an archived source report by ID without requiring the unified report d
   expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/research/reports/' + archive])
 })
 
-function open(options: { missing?: boolean; chartMissing?: boolean } = {}) {
+function open(options: { missing?: boolean; chartMissing?: boolean; extra?: number } = {}) {
   const latestSummary = { report_id: latest, as_of: asOf }
   const previousSummary = { report_id: previous, as_of: '2026-11-24T20:00:00+09:00' }
   const fetchMock = vi.fn(async (path: string) => {
@@ -54,8 +54,11 @@ function open(options: { missing?: boolean; chartMissing?: boolean } = {}) {
       const isLatest = path.endsWith(latest)
       return Response.json({ present: true, report: {
         ...(isLatest ? latestSummary : previousSummary), expected_price_session: '2026-11-25',
-        score_formula: 'clip(0.7*F + 0.3*N - R, 0, 100)', evaluations: isLatest ? [excluded, row] : [excluded],
-        candidates: isLatest ? [{ ...row, rank: 1 }] : [],
+        score_formula: 'clip(0.7*F + 0.3*N - R, 0, 100)', evaluations: isLatest ? [excluded, row,
+          ...Array.from({ length: options.extra ?? 0 }, (_, n) => ({ ...excluded, symbol: String(100000 + n) }))] : [excluded],
+        candidate_comparison: { changes: { '005930': { new: true } } },
+        candidates: isLatest ? [{ ...row, rank: 1, recent_news_complete: false, chart_signal: { grade: 'CAUTION' },
+          financial_breakdown: { ...row.financial_breakdown, turnover: { points: 5, maximum: 10 } } }] : [],
       } })
     }
     if (path === '/api/research/chart/005930?report_id=' + latest) return Response.json(options.chartMissing
@@ -73,6 +76,7 @@ function open(options: { missing?: boolean; chartMissing?: boolean } = {}) {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   window.history.replaceState(null, '', '/')
 })
@@ -109,7 +113,7 @@ it('opens a report-bound drawer with recorded evidence and a keyboard-selectable
   const dialog = await screen.findByRole('dialog', { name: '삼성전자 005930' })
   const details = within(dialog)
   expect(details.getByText('연결 재무 근거')).toBeTruthy()
-  expect(details.getByText('뉴스 근거').getAttribute('title')).toBe('event-1')
+  expect(details.getByText('뉴스 근거').getAttribute('title')).toBeNull()
   expect(details.getByText('저장된 위험 이력 범위 확인 불가')).toBeTruthy()
   expect(details.getByText('재무 자문 항목')).toBeTruthy()
   expect(details.getByText('가격이 20일 이동평균 아래로 이탈하면 추천 무효')).toBeTruthy()
@@ -155,4 +159,54 @@ it('distinguishes missing report storage and a missing chart for a present repor
   fireEvent.click(await screen.findByRole('button', { name: '삼성전자 005930' }))
   expect(await screen.findByText('보고서 기준으로 표시할 저장 일봉이 없습니다.')).toBeTruthy()
   expect(screen.queryByRole('slider', { name: '차트 거래일' })).toBeNull()
+})
+
+it('opens final candidate evidence with coverage and warnings before the chart and no raw titles', async () => {
+  const { container } = open()
+  const finalists = await screen.findByRole('region', { name: '최종 후보' })
+  for (const text of ['오늘의 최종 후보 (1종목)', '신규', '총점 77.1', '일부 수집', '3년 위험 이력 미완료', '차트 주의 등급으로 매수 보류']) {
+    expect(finalists.textContent).toContain(text)
+  }
+  fireEvent.click(within(finalists).getByRole('button', { name: '차트·근거 보기' }))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog.textContent).toContain('매출채권·재고 회전율')
+  expect(dialog.textContent!.indexOf('추천 무효')).toBeLessThan(dialog.textContent!.indexOf('저장 일봉과 기술 분석'))
+  expect(document.querySelector('[title*="UR-"],[title*="event-1"]')).toBeNull()
+  expect(container.querySelector('.table-sticky-col')).toBeTruthy()
+})
+
+it('paginates by twenty at either end and returns focus to the start', async () => {
+  open({ extra: 21 })
+  const table = await screen.findByRole('table', { name: '종목별 리서치 판정' })
+  expect(within(table).getAllByRole('row')).toHaveLength(21)
+  const next = screen.getAllByRole('button', { name: '다음' })
+  expect(next).toHaveLength(2)
+  fireEvent.click(next[1])
+  expect(within(table).getAllByRole('row')).toHaveLength(4)
+  expect(document.activeElement?.classList.contains('research-table-top')).toBe(true)
+  fireEvent.click(screen.getAllByRole('button', { name: '이전' })[0])
+  expect(within(table).getAllByRole('row')).toHaveLength(21)
+})
+
+it('offers a return to swing for missing symbols', async () => {
+  window.history.replaceState(null, '', '/research?symbol=123456')
+  open()
+  expect(await screen.findByText('최신 장기 보고서에 없는 종목입니다')).toBeTruthy()
+  expect(screen.getByRole('link', { name: '스윙으로 돌아가기' }).getAttribute('href')).toBe('/swing')
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('polls the list without downloading the same selected report again', async () => {
+  vi.useFakeTimers()
+  window.history.replaceState(null, '', '/research?report=' + previous)
+  const path = '/api/research/reports'
+  const api = vi.fn(async (url: string) => Response.json(url === path
+    ? { present: true, reports: [{ report_id: latest }, { report_id: previous }] }
+    : { present: true, report: { report_id: previous, candidates: [], evaluations: [] } }))
+  vi.stubGlobal('fetch', api)
+  render(<PollProvider defaultInterval={30}><Research /></PollProvider>)
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  await act(() => vi.advanceTimersByTimeAsync(90000))
+  expect(api.mock.calls.filter(([url]) => url === path).length).toBeGreaterThan(1)
+  expect(api.mock.calls.filter(([url]) => url === path + '/' + previous)).toHaveLength(1)
 })

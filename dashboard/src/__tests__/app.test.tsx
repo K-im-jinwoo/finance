@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { PollProvider, postJson, usePolling, useResource } from '../api/client'
 import App, { canonicalLocation } from '../App'
 
 const researchFailure = vi.hoisted(() => ({ active: false }))
@@ -14,6 +15,7 @@ vi.mock('../pages/Research', async importOriginal => {
 afterEach(() => {
   cleanup()
   researchFailure.active = false
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   localStorage.clear()
@@ -49,13 +51,13 @@ it('persists theme and market color settings independently', async () => {
     read_only: false, orders_enabled: false, telegram_delivery_enabled: false, routes: ['/research'], phase_b_available: false,
   }))))
   render(<App />)
-  expect(await screen.findByText('이 서버에서 읽기 전용 자료 API를 사용할 수 없습니다.')).toBeTruthy()
+  expect(await screen.findByText('저장된 자료에 연결할 수 없습니다. 잠시 후 새로고침해 주세요.')).toBeTruthy()
   expect(document.documentElement.dataset.theme).toBe('light')
   fireEvent.click(screen.getByRole('button', { name: '다크 테마로 전환' }))
-  const pnlToggle = screen.getByRole('button', { name: /^KRX 적\/청/ })
+  const pnlToggle = screen.getByRole('button', { name: /^상승 빨강/ })
   expect(pnlToggle.getAttribute('aria-pressed')).toBe('false')
   fireEvent.click(pnlToggle)
-  expect(screen.getByRole('button', { name: /^글로벌 녹\/적/ }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('button', { name: /^상승 초록/ }).getAttribute('aria-pressed')).toBe('true')
   await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'))
   expect(document.documentElement.dataset.pnl).toBe('global')
   expect(localStorage.getItem('finance.theme')).toBe('dark')
@@ -124,18 +126,18 @@ it('contains a page render failure, allows retry and resets the boundary when na
 
   researchFailure.active = false
   fireEvent.click(within(main).getByRole('button', { name: '다시 시도' }))
-  expect(await within(main).findByRole('heading', { name: '통합 리서치 & 차트', level: 1 })).toBeTruthy()
+  expect(await within(main).findByRole('heading', { name: '종목 리서치', level: 1 })).toBeTruthy()
   expect(within(main).queryByRole('alert')).toBeNull()
 
   const navigate = (name: string) => fireEvent.click(within(navigation).getByRole('link', { name }))
-  navigate('운영·포트폴리오')
+  navigate('운영 상태')
   researchFailure.active = true
-  navigate('통합 리서치 & 차트')
+  navigate('종목 리서치')
   expect(await within(main).findByRole('alert')).toBeTruthy()
 
-  navigate('운영·포트폴리오')
+  navigate('운영 상태')
   expect(location.pathname).toBe('/ops')
-  expect(await within(main).findByRole('heading', { name: '운영·포트폴리오', level: 1 })).toBeTruthy()
+  expect(await within(main).findByRole('heading', { name: '운영 상태', level: 1 })).toBeTruthy()
   expect(within(main).queryByRole('alert')).toBeNull()
 })
 
@@ -150,15 +152,96 @@ it('shows only one synthetic-data chip and keeps internal evidence codes out of 
   const { container } = render(<App />)
   const header = within(container.querySelector('.global-bar')!)
   expect(header.queryByText('MULTI-TRACK')).toBeNull()
-  const navigation = await screen.findByRole('link', { name: '테마·스윙 & 성과' })
+  const navigation = await within(screen.getByRole('navigation', { name: '대시보드 메뉴' })).findByRole('link', { name: '테마·스윙' })
   fireEvent.click(navigation)
   expect(await header.findAllByText('테스트 데이터')).toHaveLength(1)
   expect(await screen.findByRole('heading', { name: '테마·스윙 보고서', level: 2 })).toBeTruthy()
   expect(screen.queryByText(reportId)).toBeNull()
   expect(header.queryByText('UNKNOWN')).toBeNull()
   const tabs = screen.getByRole('navigation', { name: '스윙·성과 보기' })
-  fireEvent.click(within(tabs).getByRole('link', { name: '사후 성과 트래커' }))
+  fireEvent.click(within(tabs).getByRole('link', { name: '추천 이후 수익률' }))
   expect(header.queryByText('MULTI-TRACK')).toBeNull()
   fireEvent.click(within(tabs).getByRole('link', { name: '스윙 보고서' }))
   expect(header.queryByText('UNKNOWN')).toBeNull()
+})
+
+it('keeps the four mobile destinations in order and highlights More for secondary pages', async () => {
+  mockPhaseB()
+  window.history.replaceState(null, '', '/research')
+  render(<App />)
+  const tabs = within(await screen.findByRole('navigation', { name: '주요 화면' }))
+  expect(tabs.getAllByRole('link').map(link => link.textContent)).toEqual(['홈', '장기', '스윙', '단타'])
+  const more = tabs.getByRole('button', { name: '더보기' })
+  expect(more.getAttribute('aria-current')).toBe('page')
+  expect(screen.getByText('모의')).toBeTruthy()
+  fireEvent.click(more)
+  const drawer = within(screen.getByRole('dialog'))
+  expect(drawer.getAllByRole('link').map(link => link.textContent)).toEqual(['종목 리서치', '운영 상태'])
+  fireEvent.change(drawer.getByRole('combobox', { name: '손익 색상' }), { target: { value: 'global' } })
+  expect(document.documentElement.dataset.pnl).toBe('global')
+  fireEvent.change(drawer.getByRole('combobox', { name: '자동 새로고침 주기' }), { target: { value: '0' } })
+  fireEvent.click(drawer.getByRole('link', { name: '운영 상태' }))
+  expect(location.pathname).toBe('/ops')
+  expect(more.getAttribute('aria-current')).toBe('page')
+  fireEvent.click(tabs.getByRole('link', { name: '테마·스윙' }))
+  expect(more.getAttribute('aria-current')).toBeNull()
+  await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+  expect(window.scrollTo).toHaveBeenLastCalledWith(0, 0)
+  expect(document.activeElement).toBe(screen.getByRole('main'))
+})
+
+function Probe({ path, immutable }: { path: string; immutable?: boolean }) {
+  const { data, error } = useResource<{ value: string }>(path, { immutable })
+  const { refresh, setInterval } = usePolling()
+  return <><span>{error ?? data?.value}</span>
+    <button onClick={refresh}>갱신</button>
+    <button onClick={() => setInterval(0)}>멈춤</button>
+  </>
+}
+
+it('waits a full interval after a slow response and cancels the next timer on pause', async () => {
+  vi.useFakeTimers()
+  let finish!: (response: Response) => void
+  const request = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve }))
+    .mockImplementation(async () => Response.json({ value: '두 번째' }))
+  vi.stubGlobal('fetch', request)
+  render(<PollProvider defaultInterval={5}><Probe path="/api/research/reports" /></PollProvider>)
+  await act(() => vi.advanceTimersByTimeAsync(17000))
+  expect(request).toHaveBeenCalledTimes(1)
+  await act(async () => { finish(Response.json({ value: '첫 번째' })); await vi.advanceTimersByTimeAsync(0) })
+  expect(screen.getByText('첫 번째')).toBeTruthy()
+  await act(() => vi.advanceTimersByTimeAsync(4999))
+  expect(request).toHaveBeenCalledTimes(1)
+  await act(() => vi.advanceTimersByTimeAsync(1))
+  expect(request).toHaveBeenCalledTimes(2)
+  fireEvent.click(screen.getByText('멈춤'))
+  await act(() => vi.advanceTimersByTimeAsync(30000))
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
+it.each([
+  ['/api/research/reports/UR-first', undefined],
+  ['/api/swing/reports/SW-first', undefined],
+  ['/api/archive/item', true],
+] as const)('loads immutable %s once, then honors manual refresh and a new selection', async (path, immutable) => {
+  vi.useFakeTimers()
+  const request = vi.fn(async () => Response.json({ value: '저장본' }))
+  vi.stubGlobal('fetch', request)
+  const view = (url: string) => <PollProvider defaultInterval={30}><Probe path={url} immutable={immutable} /></PollProvider>
+  const { rerender } = render(view(path))
+  await act(() => vi.advanceTimersByTimeAsync(90000))
+  expect(request).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByText('갱신'))
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  expect(request).toHaveBeenCalledTimes(2)
+  rerender(view(path + '-second'))
+  await act(() => vi.advanceTimersByTimeAsync(30000))
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
+it('explains failed actions without exposing browser network errors', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    .mockResolvedValueOnce(Response.json({ error: 'LOCAL_SESSION_REQUIRED' }, { status: 401 })))
+  await expect(postJson('/api/action', {})).rejects.toThrow(/연결.*새로고침/)
+  await expect(postJson('/api/action', {})).rejects.toThrow(/만료.*다시 열어/)
 })

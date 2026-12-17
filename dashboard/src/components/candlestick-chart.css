@@ -1,5 +1,5 @@
 .research-chart { gap: var(--space-2); }
-.research-chart-svg { display: block; width: 100%; height: auto; }
+.research-chart-svg { touch-action: pan-y pinch-zoom; cursor: crosshair; display: block; width: 100%; height: auto; }
 .research-chart-axis-text, .research-chart-axis-title {
   fill: var(--text-secondary);
   font: 12px var(--font-ui);
@@ -68,3 +68,31 @@
 .research-chart-readout dd { margin: 0; font-variant-numeric: tabular-nums; }
 .research-chart-data { border-block-start: 1px solid var(--border-subtle); }
 .research-chart-data > summary { min-height: 44px; align-content: center; }
+
+.research-period { justify-content: space-between; }
+.research-period .cluster { gap: var(--space-1); }
+.research-period button { min-width: 44px; padding-inline: var(--space-2); }
+.research-period button[aria-pressed="true"], .research-chart-controls button[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+.research-period button:enabled:hover, .research-chart-controls button:enabled:hover { border-color: var(--accent-text); }
+.research-selected {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-block: 1px solid var(--border-subtle);
+  font-size: 0.875rem;
+}
+.research-ohlc {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));
+  gap: var(--space-2);
+}
+.research-ohlc dt { color: var(--text-secondary); }
+.research-ohlc dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+@media (max-width: 479px) {
+  .research-ohlc { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .research-ohlc > div { display: flex; justify-content: space-between; flex-wrap: wrap; }
+}

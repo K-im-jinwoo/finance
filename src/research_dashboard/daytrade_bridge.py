@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import date as calendar_date
+from decimal import Decimal
 from pathlib import Path
 import re
 import sqlite3
@@ -22,10 +23,15 @@ except ModuleNotFoundError as exc:
     from stock_assistant.daytrade import MODE, build_trading_report, render_markdown_report, run_paper_session
 
 from stock_assistant.daytrade.ledger import APPLICATION_ID, DaytradeLedger, FixtureCosts, isolated_path
+from stock_assistant.daytrade.contracts import canonical
 from stock_assistant.daytrade.market import QualityPolicy
+from stock_assistant.daytrade.report import APPROVED_COST_STATUS, _cost_policy, trading_inventory
+from stock_assistant.daytrade.risk import RiskState
 from stock_assistant.daytrade.stream import run_observed_stream
 
 SESSION_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+RECENT_SESSIONS = 10
+REPORT_ERRORS = (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, LookupError, AttributeError, sqlite3.Error)
 CONFIG_KEYS = {
     "quality": ("candle_max_age_seconds", "quote_max_age_seconds", "ranking_max_age_seconds"),
     "scanner_config": ("max_watch", "require_common_stock", "max_price", "min_price", "min_turnover",
@@ -147,7 +153,7 @@ class _ReadOnlyLedger(DaytradeLedger):
     schema and metadata checks here; a read transaction holds a coherent snapshot
     even if a separately invoked local CLI is writing the same ledger.
     """
-    def __init__(self, root, *, inactive_wal=False):
+    def __init__(self, root, *, inactive_wal=False, summary=False):
         self.path = isolated_path(root)
         uri = self.path.as_uri() + "?mode=ro"
         self.connection = sqlite3.connect(uri + ("&immutable=1" if inactive_wal else ""), uri=True)
@@ -156,7 +162,12 @@ class _ReadOnlyLedger(DaytradeLedger):
             self.connection.execute("BEGIN")
             if self.connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
                 raise ValueError("daytrade database identity mismatch")
-            self.meta = {key: json.loads(value) for key, value in self.connection.execute("SELECT key,value FROM meta")}
+            query = "SELECT key,value FROM meta"
+            if summary:
+                # Live sessions persist capabilities separately from the large diagnostics checkpoint.
+                query += """ WHERE key IN ('schema','mode','quality','fixture_costs','initial_capital',
+                    'profile','synthetic','stream_provenance','paper_ready','cost_policy_status','daemon_settings')"""
+            self.meta = {key: json.loads(value) for key, value in self.connection.execute(query)}
             if self.meta.get("schema") != 1 or self.meta.get("mode") != MODE:
                 raise ValueError("unsupported ledger or execution mode")
             self.quality = QualityPolicy(**self.meta["quality"])
@@ -178,7 +189,107 @@ def _sample_path(root):
     return None
 
 
-def read_daytrade_report(root, *, dated=False):
+def _summary_report(ledger):
+    meta = ledger.meta
+    db = ledger.connection
+    if "profile" not in meta:
+        # Offline sessions write their final metadata to a CLOCK event instead.
+        row = db.execute("""SELECT payload FROM events WHERE kind='CLOCK'
+                            ORDER BY sequence DESC LIMIT 1""").fetchone()
+        if row:
+            checkpoint = json.loads(row[0])["data"].get("_bot_summary", {})
+            for key in ("profile", "stream_provenance", "cost_policy_status", "paper_ready"):
+                if key in checkpoint:
+                    meta[key] = checkpoint[key]
+    state = ledger.state()
+    capital = Decimal(meta["initial_capital"])
+    last = db.execute("SELECT at FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
+    valuation = ledger._valuation(state, last[0]) if last else {"status": "KNOWN", "equity": capital}
+    net = valuation["equity"] - capital if valuation["equity"] is not None else None
+    inventory, trades, fills = trading_inventory(
+        json.loads(payload) for payload, in db.execute("""
+            SELECT f.payload FROM paper_fills AS f LEFT JOIN events AS e ON e.id=f.event_id ORDER BY e.sequence
+        """))
+    realized = sum((f["realized_pnl"] for f in fills if f["realized_pnl"] is not None), Decimal(0))
+    wins = sum(t["realized_pnl"] > 0 for t in trades)
+    losses = sum(t["realized_pnl"] < 0 for t in trades)
+    source = "SYNTHETIC" if meta["synthetic"] else "OBSERVATION"
+    if (meta.get("stream_provenance") or {}).get("kind") in {"RECORDED", "LIVE_RECORDED"}:
+        source = "LIVE_RECORDED"
+    cost_status, notice = _cost_policy(meta["fixture_costs"], meta)
+    ready = bool(meta.get("paper_ready")) and cost_status == APPROVED_COST_STATUS
+    risk = RiskState.restore(state["risk"])
+    return json.loads(canonical({
+        "mode": meta["mode"], "profile": meta.get("profile", "UNSPECIFIED"), "orders_enabled": False,
+        "dataset_kind": source, "data_source": source, "sessions": state["sessions"], "paper_ready": ready,
+        "cost_policy_status": cost_status, "cost_policy_notice": notice,
+        "execution_mode": "SIMULATED_FILL" if meta["synthetic"] and ledger.costs else "OBSERVATION_ONLY",
+        "positions": {k: v for k, v in inventory.items() if v["quantity"]},
+        "current_risk": {"phase": str(risk.phase), "locks": sorted(risk.locks), "reasons": risk.reasons,
+                         "entry_allowed": bool(ready and risk.candidate_entry_allowed)},
+        "account": {"initial_capital": capital, "cash": Decimal(state["cash"]), "final_equity": valuation["equity"],
+                    "valuation_status": valuation["status"], "net_pnl": net, "realized_pnl_net": realized,
+                    "return_pct": net * 100 / capital if net is not None else None,
+                    "completed_trades": len(trades), "wins": wins, "losses": losses,
+                    "win_rate_pct": Decimal(wins) * 100 / len(trades) if trades else None},
+    }))
+
+
+def _daily_result(day, report):
+    account = report["account"]
+    trades = report.get("completed_trades", [])
+    pnl = Decimal(account["realized_pnl_net"])
+    capital = Decimal(account["initial_capital"])
+    return {"date": day, "data_source": report["data_source"],
+            "realized_pnl_net": str(pnl), "initial_capital": str(capital),
+            "return_pct": str(pnl * 100 / capital), "completed_trades": account["completed_trades"],
+            "wins": account.get("wins", sum(Decimal(t["realized_pnl"]) > 0 for t in trades)),
+            "losses": account.get("losses", sum(Decimal(t["realized_pnl"]) < 0 for t in trades))}
+
+
+def _recent_days(root, report):
+    if len(report["sessions"]) != 1:
+        return []
+    day = next(iter(report["sessions"]))
+    days = [_daily_result(day, report)]
+    root = Path(root).resolve()
+    if root.parent.name == "daily" and root.name == day:
+        daily = root.parent
+    elif root.name == "latest":
+        daily = root.parent / "daily"
+    else:
+        return days
+    try:
+        earlier = sorted((p.name for p in _unredirected_path(daily).iterdir()
+                          if p.name < day and _valid_session_date(p.name)), reverse=True)
+    except (OSError, ValueError, RuntimeError):
+        return days
+    for date in earlier:
+        if len(days) == RECENT_SESSIONS:
+            break
+        try:
+            session = _session_root(daily, date)
+            prior = _read_report(session, dated=True, summary=True)
+            if prior["present"] and set(prior["report"]["sessions"]) == {date}:
+                days.append(_daily_result(date, prior["report"]))
+        except REPORT_ERRORS:
+            continue
+    return days
+
+
+def _recent_cumulative(root, report):
+    days = _recent_days(root, report)
+    # The daemon carries closing cash forward. Use the oldest opening balance once.
+    total = sum((Decimal(d["realized_pnl_net"]) for d in days), Decimal(0))
+    capital = Decimal(days[-1]["initial_capital"]) if days else None
+    return {"days": days, "sessions_counted": len(days),
+            "source_mixed": len({d["data_source"] for d in days}) > 1,
+            "total_net_pnl": str(total),
+            "total_return_pct": str(total * 100 / capital) if capital else None,
+            **{k: sum(d[k] for d in days) for k in ("completed_trades", "wins", "losses")}}
+
+
+def _read_report(root, *, dated, summary):
     path = isolated_path(root)
     result = {"present": path.is_file(), "orders_enabled": False, "paper_ready": False,
               "sample_available": not dated and _sample_path(root) is not None, "report": None, "markdown": None}
@@ -187,12 +298,12 @@ def read_daytrade_report(root, *, dated=False):
     # A fully checkpointed WAL-mode database otherwise creates journal sidecars
     # even when opened read-only. Active WALs still need SQLite's live snapshot.
     identity = _inactive_wal_identity(path) if dated else None
-    ledger = _ReadOnlyLedger(root, inactive_wal=identity is not None)
+    ledger = _ReadOnlyLedger(root, inactive_wal=identity is not None, summary=summary)
     try:
-        report = build_trading_report(ledger)
+        report = _summary_report(ledger) if summary else build_trading_report(ledger)
         if dated and (settings := read_public_settings(ledger.meta.get("daemon_settings"))):
             result["live_settings"] = settings
-        result.update(report=report, markdown=render_markdown_report(report))
+        result.update(report=report, markdown=None if summary else render_markdown_report(report))
     finally:
         ledger.close()
     if identity is not None and _inactive_wal_identity(path) != identity:
@@ -200,7 +311,14 @@ def read_daytrade_report(root, *, dated=False):
     return result
 
 
-def read_daytrade_session(root, date, state_root=None):
+def read_daytrade_report(root, *, dated=False, summary=False):
+    result = _read_report(root, dated=dated, summary=summary)
+    if result["present"]:
+        result["recent_cumulative"] = _recent_cumulative(root, result["report"])
+    return result
+
+
+def read_daytrade_session(root, date, state_root=None, *, summary=False):
     unavailable = {"present": False, "orders_enabled": False, "paper_ready": False,
                    "sample_available": False, "report": None, "markdown": None}
     if not _valid_session_date(date):
@@ -211,7 +329,7 @@ def read_daytrade_session(root, date, state_root=None):
     except (OSError, RuntimeError, ValueError):
         return {**unavailable, "reason": "DAYTRADE_SESSION_UNAVAILABLE"}
     try:
-        result = read_daytrade_report(session, dated=True)
+        result = read_daytrade_report(session, dated=True, summary=summary)
         if not result["present"]:
             return {**unavailable, "reason": "DAYTRADE_SESSION_UNAVAILABLE"}
         sessions = result["report"]["sessions"]
@@ -220,7 +338,7 @@ def read_daytrade_session(root, date, state_root=None):
         if set(sessions) != {date}:
             return {**unavailable, "reason": "DAYTRADE_SESSION_DATE_MISMATCH"}
         return result
-    except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, LookupError, AttributeError, sqlite3.Error):
+    except REPORT_ERRORS:
         return {**unavailable, "reason": "DAYTRADE_REPORT_UNAVAILABLE"}
 
 

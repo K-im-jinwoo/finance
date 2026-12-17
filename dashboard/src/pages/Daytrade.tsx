@@ -8,8 +8,8 @@ import { EquityDrawdownChart } from '../components/Charts'
 import { Badge, Empty, MetricGrid, Panel, Pnl, ResourceState, Skeleton, SummaryMoney, Table, Select } from '../components/ui'
 import { finite, kst, money, numeric, percent, spreadText, summaryMoney, turnoverText } from '../utils/formatters'
 import { evidenceLabel, labelForCode, readableLog } from '../utils/labels'
-import { equityPoints, labelFor, newest, reasonsFor, RISK_LIMIT, SIGNAL_LIMIT, symbolLabel } from './daytradeData'
-import type { Amount, DaytradeData, DaytradeReport, Scan } from './daytradeData'
+import { equityPoints, groupHistory, labelFor, reasonsFor, rejectedReasons, symbolLabel } from './daytradeData'
+import type { Amount, DaytradeData, DaytradeReport, RecentCumulative, Scan } from './daytradeData'
 
 function Disclosure({ summary, render }: { summary: string; render: () => ReactNode }) {
   const [opened, setOpened] = useState(false)
@@ -19,25 +19,22 @@ function Disclosure({ summary, render }: { summary: string; render: () => ReactN
   </details>
 }
 
-type HistoryItem = { at: string; title: string; detail: string }
+type HistoryItem = { at: string; key: string; title: string; detail: string }
 
-function HistoryList({ rows }: { rows: HistoryItem[] }) {
-  return <ul className="evidence-list">
-    {rows.map(({ at, title, detail }, index) => <li key={at + '-' + index}>
-      <strong>{title}</strong><p className="muted">{detail}</p>
-    </li>)}
-  </ul>
-}
-
-function History({ rows, limit, previousLabel, empty }: {
-  rows: HistoryItem[]; limit: number; previousLabel: string; empty: string
-}) {
-  const ordered = newest(rows)
-  if (!ordered.length) return <Empty>{empty}</Empty>
+function History({ rows, empty }: { rows: HistoryItem[]; empty: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const groups = groupHistory(rows, item => item.key)
+  if (!groups.length) return <Empty>{empty}</Empty>
   return <>
-    <HistoryList rows={ordered.slice(0, limit)} />
-    {ordered.length > limit && <Disclosure summary={previousLabel + ' (' + (ordered.length - limit) + '건)'}
-      render={() => <HistoryList rows={ordered.slice(limit)} />} />}
+    <ul className="evidence-list">
+      {groups.slice(0, expanded ? groups.length : 5).map(({ row, count }, index) => <li key={row.at + '-' + index}>
+        <strong>{row.title}</strong> {count > 1 && <Badge>×{count}회</Badge>}
+        <p className="muted">{kst(row.at)} · {row.detail}</p>
+      </li>)}
+    </ul>
+    {groups.length > 5 && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {expanded ? '접기' : '더보기 (' + (groups.length - 5) + '건)'}
+    </button>}
   </>
 }
 
@@ -45,29 +42,31 @@ function Scans({ scans, names }: { scans: Scan[]; names: Record<string, string> 
   const scan = scans.at(-1)
   if (!scan) return <Empty>기록된 탐색 결과가 없습니다.</Empty>
   const prior = scans.slice(0, -1).slice(-10).reverse()
-  const rejectedCount = scan.rejected_count ?? scan.rejected.length
-  const reasons = new Map<string, number>()
-  if (scan.rejected_counts) {
-    for (const [code, count] of Object.entries(scan.rejected_counts)) reasons.set(labelFor(code), count)
-  } else {
-    for (const row of scan.rejected) {
-      const reason = labelFor(row.reason || row.reasons?.[0])
-      reasons.set(reason, (reasons.get(reason) ?? 0) + 1)
-    }
-  }
+  const reasons = rejectedReasons(scan)
+  const rejectedCount = scan.rejected_count ?? [...reasons.values()].reduce((sum, n) => sum + n, 0)
   const rejectedSummary = rejectedCount === scan.rejected.length ? scan.rejected.length + '종목'
     : '상세 ' + scan.rejected.length + ' / 전체 ' + rejectedCount + '종목'
   return <>
     <p><strong>최신 탐색</strong> <span className="mono">{kst(scan.at)}</span> · 기록된 탐색 {scans.length}회</p>
     <p className="muted">선정 {scan.selected.length}종목 · 제외 {rejectedCount}종목</p>
-    {scan.selected.length ? <Table label="감시 종목 선정" columns={['종목', '거래대금 / 거래량 순위', '거래대금', '매수·매도 호가차', '선정 사유']}>
+    {scan.selected.length ? <>
+      <div className="mobile-cards">{scan.selected.map(row => <article key={row.symbol}>
+        <strong>{symbolLabel(names, row.symbol, row.name)}</strong> {row.entry_blocked && <Badge tone="warn">감시 전용</Badge>}
+        <p>거래대금 {turnoverText(row.turnover)} · 호가차 {spreadText(row.spread_bps, row.entry_blocked)}</p>
+        <details><summary>선정 사유</summary>
+          <p>거래대금 순위 {row.rank_turnover ?? '—'} · 거래량 순위 {row.rank_volume ?? '—'}</p>
+          {reasonsFor(row.selection_reasons)}
+        </details>
+      </article>)}</div>
+      <Table className="desktop-table" stickyFirstColumn label="감시 종목 선정" columns={['종목', '거래대금 / 거래량 순위', '거래대금', '매수·매도 호가차']}>
       {scan.selected.map((row, index) => <tr key={index}>
-        <th scope="row">{symbolLabel(names, row.symbol, row.name)}</th>
+        <th scope="row">{symbolLabel(names, row.symbol, row.name)} {row.entry_blocked && <Badge tone="warn">감시 전용</Badge>}
+          <details><summary>선정 사유</summary>{reasonsFor(row.selection_reasons)}</details></th>
         <td className="mono">{row.rank_turnover ?? '—'} / {row.rank_volume ?? '—'}</td>
         <td className="mono">{turnoverText(row.turnover)}</td>
-        <td className="mono">{spreadText(row.spread_bps, row.entry_blocked)}</td><td>{reasonsFor(row.selection_reasons)}</td>
+        <td className="mono">{spreadText(row.spread_bps, row.entry_blocked)}</td>
       </tr>)}
-    </Table> : <Empty>선정된 종목이 없습니다.</Empty>}
+    </Table></> : <Empty>선정된 종목이 없습니다.</Empty>}
     <p className="muted">호가차는 매도 1호가와 매수 1호가의 가격 차이 비율입니다.</p>
     <ul className="cluster reason-list" aria-label="제외 사유 분포">
       {[...reasons].map(([reason, count]) => <li key={reason}><Badge>{reason} {count}종목</Badge></li>)}
@@ -94,23 +93,34 @@ function WonPnl({ amount, compact = false }: { amount: Amount; compact?: boolean
 }
 
 function DaytradeMetrics({ report }: { report: DaytradeReport }) {
-  const { account, sessions } = report
-  const sessionNames = Object.values(sessions).map(labelFor)
-  const sessionDates = Object.keys(sessions)
+  const { account } = report
   return <MetricGrid metrics={[
-    { label: '초기 자본', value: <SummaryMoney value={account.initial_capital} />, detail: money(account.initial_capital) + ' · 단타 전용 모의 자본' },
-    { label: '최종 현금', value: <SummaryMoney value={account.cash} />, detail: money(account.cash) + ' · 매수·매도 비용 반영' },
-    { label: '최종 평가자산', value: <SummaryMoney value={account.final_equity} />,
-      detail: money(account.final_equity) + (account.valuation_status === 'MARK_UNCERTAIN' ? ' · 평가 확인 불가' : ' · 매수호가 및 예상 청산 비용 기준') },
-    { label: '총 순손익', value: <WonPnl amount={account.net_pnl} compact />,
-      detail: <><WonPnl amount={account.net_pnl} /> · 비용 차감 실현 손익 <WonPnl amount={account.realized_pnl_net} /></> },
-    { label: '수익률', value: <Pnl value={finite(account.return_pct)} format={percent} />, detail: '초기 자본 대비 순손익' },
-    { label: '완결 거래', value: numeric(account.completed_trades, '회'), detail: '매수부터 전량 매도까지' },
-    { label: '승률', value: percent(account.win_rate_pct), detail: '완결 거래만 집계' },
-    { label: '관측 최대 낙폭', value: percent(account.mdd_pct),
-      detail: account.mdd_uncertain ? '평가 누락으로 MDD 확인 불가' : '기록된 평가 시점 기준' },
-    { label: '세션 상태', value: sessionNames.join(' · ') || '확인 불가', detail: sessionDates.join(' · ') },
+    { label: '초기 자본', value: <SummaryMoney value={account.initial_capital} />, detail: money(account.initial_capital) },
+    { label: '당일 손익', value: <WonPnl amount={account.net_pnl} compact />,
+      detail: <>실현손익 <WonPnl amount={account.realized_pnl_net} /></> },
+    { label: '당일 수익률', value: <Pnl value={finite(account.return_pct)} format={percent} />, detail: '초기 자본 대비' },
+    { label: '매도 완료', value: numeric(account.completed_trades, '회'),
+      detail: account.completed_trades ? '승률 ' + percent(account.win_rate_pct) : '전량 매도 기준' },
   ]} />
+}
+
+function Cumulative({ recent }: { recent: RecentCumulative }) {
+  return <Panel title="일자별 누적 성과">
+    <div className="cluster">
+      <strong>최근 {recent.sessions_counted}거래일 실현손익 <WonPnl amount={recent.total_net_pnl} /></strong>
+      <Pnl value={finite(recent.total_return_pct)} format={percent} />
+      <span>매도 완료 {recent.completed_trades}회 · {recent.wins}승 {recent.losses}패</span>
+    </div>
+    {recent.source_mixed && <p className="notice notice-warn">서로 다른 시세 출처가 섞인 합계입니다. 거래일별 출처를 확인하세요.</p>}
+    <Disclosure summary="거래일별 실현손익 보기" render={() =>
+      <Table stickyFirstColumn label="일자별 단타 성과" columns={['거래일', '출처', '실현손익', '수익률', '매도 완료', '승패']}>
+        {recent.days.map(day => <tr key={day.date}>
+          <th scope="row">{day.date}</th><td>{evidenceLabel(day.data_source) ?? '출처 미기록'}</td>
+          <td><WonPnl amount={day.realized_pnl_net} /></td><td>{percent(day.return_pct)}</td>
+          <td>{day.completed_trades}회</td><td>{day.wins}승 {day.losses}패</td>
+        </tr>)}
+      </Table>} />
+  </Panel>
 }
 
 function Positions({ report, names }: { report: DaytradeReport; names: Record<string, string> }) {
@@ -173,35 +183,28 @@ function Signals({ report, names }: { report: DaytradeReport; names: Record<stri
       </Select></label>
       <label>종목 검색 <input type="search" value={query} onChange={event => setQuery(event.target.value)} /></label>
     </div>
-    <History rows={filtered.map(signal => ({
+    <History key={action + ':' + query} rows={filtered.map(signal => ({
+      key: JSON.stringify([signal.symbol, signal.action, signal.exit_reason || signal.reasons]),
       at: signal.at,
       title: symbolLabel(names, signal.symbol, signal.name) + ' · ' + labelFor(signal.action) + ' · 조건 충족률 ' + percent(signal.score),
-      detail: kst(signal.at) + ' · ' + (signal.exit_reason ? labelFor(signal.exit_reason) : reasonsFor(signal.reasons)),
-    }))} limit={SIGNAL_LIMIT} previousLabel="이전 신호 더 보기" empty="조건에 맞는 기록된 신호가 없습니다." />
+      detail: signal.exit_reason ? labelFor(signal.exit_reason) : reasonsFor(signal.reasons),
+    }))} empty="조건에 맞는 기록된 신호가 없습니다." />
   </>
 }
 
 function Risk({ report, names }: { report: DaytradeReport; names: Record<string, string> }) {
-  const risk = report.current_risk
   const rows = [
     ...(report.risk_events ?? []).map(item => ({
-      at: item.at, title: labelFor(item.phase), detail: kst(item.at) + ' · ' + (item.locks.length ? reasonsFor(item.locks) : '위험 잠금 없음'),
+      key: JSON.stringify([item.phase, item.locks]), at: item.at, title: labelFor(item.phase), detail: (item.locks.length ? reasonsFor(item.locks) : '위험 잠금 없음'),
     })),
     ...(report.quality_events ?? []).map(item => ({
-      at: item.at, title: symbolLabel(names, item.symbol, item.name) + ' · 데이터 품질 확인', detail: kst(item.at) + ' · ' + reasonsFor(item.issues),
+      key: JSON.stringify([item.symbol, item.issues]), at: item.at, title: symbolLabel(names, item.symbol, item.name) + ' · 데이터 품질 확인', detail: reasonsFor(item.issues),
     })),
     ...(report.decisions ?? []).filter(item => ['SKIPPED', 'REJECTED'].includes(item.status)).map(item => ({
-      at: item.at, title: symbolLabel(names, item.symbol, item.name) + ' · 실행 보류', detail: kst(item.at) + ' · ' + labelFor(item.reason),
+      key: JSON.stringify([item.symbol, item.reason]), at: item.at, title: symbolLabel(names, item.symbol, item.name) + ' · 실행 보류', detail: labelFor(item.reason),
     })),
   ]
-  return <>
-    <p><Badge tone={risk?.locks.length ? 'danger' : risk?.entry_allowed ? 'ok' : 'unknown'}>
-      {!risk ? '현재 위험 상태 확인 불가'
-        : risk.locks.length ? '활성 잠금 · ' + reasonsFor(risk.locks)
-          : risk.entry_allowed ? '신규 진입 가능 · 종목별 조건 적용' : labelFor(risk.phase) + ' · 신규 진입 제한'}
-    </Badge></p>
-    <History rows={rows} limit={RISK_LIMIT} previousLabel="과거 품질·보류 기록 더 보기" empty="기록된 위험·품질 이벤트가 없습니다." />
-  </>
+  return <History rows={rows} empty="기록된 위험·품질 이벤트가 없습니다." />
 }
 
 function archivedReport(markdown: string) {
@@ -214,23 +217,33 @@ function archivedReport(markdown: string) {
   }).join('\n')
 }
 
-function TradingReport({ report, markdown }: { report: DaytradeReport; markdown?: string | null }) {
+function TradingReport({ report, markdown, history }: { history: ReactNode; report: DaytradeReport; markdown?: string | null }) {
   const names = report.symbol_names ?? {}
   const points = useMemo(() => equityPoints(report.equity_curve ?? [], report.account.initial_capital),
     [report.equity_curve, report.account.initial_capital])
   const fills = (report.fills ?? []).map(fill => ({ time: fill.at, side: fill.side,
     label: symbolLabel(names, fill.symbol, fill.name) + ' · 모의 ' + labelFor(fill.side) + ' ' + numeric(fill.quantity, '주') }))
+  const risk = report.current_risk
   const unflattened = Object.values(report.sessions).includes('UNFLATTENED')
   return <>
-    {unflattened && <p className="notice notice-warn"><strong>미청산 보유 종목이 남아 있습니다.</strong> 체결 원장에 기록된 청산만 반영합니다.</p>}
     <DaytradeMetrics report={report} />
+    <Panel title="미청산 보유" actions={<Badge tone={risk?.locks.length ? 'danger' : risk?.entry_allowed ? 'ok' : 'unknown'}>
+      {!risk ? '신규 진입 상태 미기록' : risk.locks.length ? '신규 진입 제한 · ' + reasonsFor(risk.locks)
+        : risk.entry_allowed ? '신규 진입 가능 · 종목별 조건 적용' : '신규 진입 제한 · ' + labelFor(risk.phase)}
+    </Badge>}>
+      {unflattened && <p className="notice notice-warn"><strong>미청산 보유 종목이 남아 있습니다.</strong> 체결 원장에 기록된 청산만 반영합니다.</p>}
+      <Positions report={report} names={names} />
+    </Panel>
+    {history}
     <Panel title="장중 평가자산과 위험 구간">
+      <div className="summary-line"><span>현금 {money(report.account.cash)}</span>
+        <span>평가자산 {money(report.account.final_equity)}</span>
+        <span>최대 낙폭 {percent(report.account.mdd_pct)}</span></div>
       <EquityDrawdownChart label="당일 평가자산" points={points} fills={fills} />
       {report.account.mdd_uncertain && <p className="muted">평가 누락으로 전체 MDD는 확인할 수 없습니다.
         {report.account.mdd_observed_pct != null && ' 기록된 평가에서 관측한 최대 낙폭 ' + percent(report.account.mdd_observed_pct)}
       </p>}
     </Panel>
-    <Panel title="미청산 보유"><Positions report={report} names={names} /></Panel>
     <Panel title="완결 거래"><Trades report={report} names={names} /></Panel>
     <Panel title="감시 종목 탐색"><Scans scans={report.scan_history ?? []} names={names} /></Panel>
     <Panel title="비용 반영 체결"><Fills report={report} names={names} /></Panel>
@@ -262,7 +275,7 @@ function DaytradeHistory({ dates }: { dates: string[] }) {
       for (const day of recent) {
         if (controller.signal.aborted) return
         try {
-          const { report } = await getJson<DaytradeData>('/api/daytrade/report?date=' + encodeURIComponent(day), controller.signal)
+          const { report } = await getJson<DaytradeData>('/api/daytrade/report?summary=1&date=' + encodeURIComponent(day), controller.signal)
           rows.push({ date: day, source: report?.data_source ?? report?.dataset_kind, account: report?.account })
         } catch {
           rows.push({ date: day })
@@ -286,8 +299,10 @@ function DaytradeHistory({ dates }: { dates: string[] }) {
       {loading ? '원장 집계 중…' : '최근 ' + recent.length + '개 원장 집계'}
     </button>
   }>
-    {!results && <p className="muted">최근 최대 5개 거래일 원장의 실현손익을 집계합니다.</p>}
+    {!results && <p className="muted">저장된 누적 집계가 없습니다. 최근 최대 5개 거래일 원장의 실현손익을 집계합니다.</p>}
     {results && <>
+      {!sameSource && realized.length === results.length &&
+        <p className="notice notice-warn">시세 출처가 다르거나 기록되지 않아 합산하지 않았습니다.</p>}
       <p role="status">{results.length}개 중 {realized.length}개 원장에서 실현손익을 확인했습니다.
         {complete && <> 누적 실현손익 <Pnl value={realized.reduce((sum, value) => sum + value, 0)} format={money} /></>}
       </p>
@@ -327,6 +342,12 @@ export default function Daytrade() {
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const report = data?.report
+  const recent = report?.recent_cumulative ?? data?.recent_cumulative
+  const sessionDay = date ?? Object.keys(report?.sessions ?? {}).sort().at(-1)
+  const eligible = dates.filter(day => !sessionDay || day <= sessionDay)
+  const history = recent?.sessions_counted ? <Cumulative recent={recent} />
+    : eligible.length ? <DaytradeHistory key={eligible.slice(0, 5).join(',')} dates={eligible} />
+      : <Panel title="일자별 누적 성과"><Empty>집계할 거래일별 원장이 없습니다.</Empty></Panel>
 
   async function startSample() {
     if (date !== null || busy || capability?.read_only !== false || !data?.sample_available || data.present) return
@@ -369,17 +390,17 @@ export default function Daytrade() {
       ? '선택한 거래일에 저장된 단타 원장이 없습니다.' : '저장된 단타 원장이 없습니다.')}
       {date === null && capability?.read_only === false && data.sample_available &&
         ' 오프라인 샘플을 실행하면 모의 결과를 확인할 수 있습니다.'}</p>}
-    {dates.length > 1 && <DaytradeHistory key={dates.slice(0, 5).join(',')} dates={dates} />}
+    {data && !report && eligible.length > 0 && history}
     {report && <>
       <div className="status-band stack" aria-label="단타 전략과 상태">
         <div className="summary-line">
-          <span><strong>{labelForCode(report.profile, '전략 확인 불가')}</strong></span>
-          {evidenceLabel(report.data_source ?? report.dataset_kind) && <span>{evidenceLabel(report.data_source ?? report.dataset_kind)}</span>}
-          {[...new Set(Object.values(report.sessions))].map(state => <span key={state}>{labelFor(state)}</span>)}
+          {Object.entries(report.sessions).map(([day, state]) => <span key={day}><strong>{day} · {state === 'UNFLATTENED' ? '마감 · 미청산 보유' : labelFor(state)}</strong></span>)}
+          <span>{labelForCode(report.profile, '단타 모의전략')}</span>
+          <span>{evidenceLabel(report.data_source ?? report.dataset_kind) ?? '시세 출처 미기록'}</span>
         </div>
-        {report.cost_policy_notice && <p className="muted">{readableLog(report.cost_policy_notice)}</p>}
+        {report.cost_policy_notice && <details><summary>수수료·세금 기준 보기</summary><p className="muted">{readableLog(report.cost_policy_notice)}</p></details>}
       </div>
-      <TradingReport key={date ?? 'default'} report={report} markdown={data?.markdown} />
+      <TradingReport history={history} key={date ?? 'default'} report={report} markdown={data?.markdown} />
     </>}
   </div>
 }

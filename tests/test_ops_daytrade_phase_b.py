@@ -104,6 +104,37 @@ class OpsDaytradeTests(unittest.TestCase):
         self.assertFalse(unstarted["present"])
         self.assertEqual(unstarted["reason"], "DAYTRADE_SESSION_NOT_RECORDED")
 
+    def test_recent_return_uses_opening_capital_before_cash_carry(self):
+        def result(day, capital, pnl):
+            return daytrade._daily_result(day, {
+                "account": {"initial_capital": capital, "realized_pnl_net": pnl, "completed_trades": 1},
+                "completed_trades": [{"realized_pnl": pnl}], "data_source": "SYNTHETIC",
+            })
+        days = [result("2026-11-18", "1100", "-55"), result("2026-11-17", "1000", "100")]
+        with patch.object(daytrade, "_recent_days", return_value=days):
+            recent = daytrade._recent_cumulative(self.root, {})
+        self.assertEqual((recent["total_net_pnl"], recent["total_return_pct"]), ("45", "4.5"))
+        self.assertEqual((recent["completed_trades"], recent["wins"], recent["losses"]), (2, 1, 1))
+
+    def test_recent_sessions_are_bounded_by_selected_date_and_skip_bad_ledgers(self):
+        for day in range(23, 10, -1):
+            self.day_session(f"2026-11-{day:02}")
+        bad = self.state / "daily/2026-11-20/.runtime/intraday-paper.sqlite3"
+        bad.write_bytes(b"broken")
+        with closing(sqlite3.connect(self.state / "daily/2026-11-19/.runtime/intraday-paper.sqlite3")) as db, db:
+            db.execute("UPDATE meta SET value=? WHERE key='stream_provenance'", (json.dumps({"kind": "SYNTHETIC"}),))
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        full = daytrade.read_daytrade_session(self.root, "2026-11-22")
+        summary = daytrade.read_daytrade_session(self.root, "2026-11-22", summary=True)
+        recent = summary["recent_cumulative"]
+        self.assertEqual(full["recent_cumulative"], recent)
+        self.assertEqual(recent["sessions_counted"], 10)
+        self.assertTrue(recent["source_mixed"])
+        self.assertEqual([d["date"] for d in recent["days"]],
+                         [f"2026-11-{i}" for i in range(22, 11, -1) if i != 20])
+        self.assertEqual(recent["total_net_pnl"], "0")
+        self.assert_unchanged(self.root, before)
+
     def test_dated_reads_refuse_links(self):
         self.day_session("2026-11-24")
         daily = self.state / "daily"
@@ -169,6 +200,15 @@ class OpsDaytradeTests(unittest.TestCase):
         self.assertFalse(result["daytrade"]["present"])
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_ops_paper_positions_are_independent_of_registered_holdings(self):
+        account = {"status": "PAUSED", "position_count": 5}
+        with patch.object(ops.LongTermAccounts, "overview", return_value=account):
+            overview = ops.get_ops_overview(self.root, {"present": False}, now=AT)
+        self.assertTrue(overview["present"])
+        self.assertEqual(overview["longterm_position_count"], 5)
+        self.assertEqual(overview["longterm_status"], "PAUSED")
+        self.assertIsNone(overview["holdings_count"])
+
     def test_ops_uses_saved_holdings_thesis_and_close_and_never_mutates(self):
         db = self.root / ".runtime/stock-assistant.sqlite3"
         store = StockRepository(db)
@@ -199,6 +239,9 @@ class OpsDaytradeTests(unittest.TestCase):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         overview = ops.get_ops_overview(self.root, status, now=AT)
         result = overview["holdings"]
+        self.assertEqual(overview["holdings_count"], 2)
+        self.assertEqual(overview["longterm_position_count"], 0)
+        self.assertEqual(overview["longterm_status"], "NO_ACCOUNT")
         self.assertEqual(result["symbol_names"], {"005930": "보유 종목"})
         self.assertEqual(overview["symbol_names"], {
             "005930": "보유 종목", "035420": "가격 검산 종목", "068270": "재무 검산 종목",

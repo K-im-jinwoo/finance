@@ -114,3 +114,23 @@ export function summaryMoney(value: unknown, signed = false) {
   }
   return money(value, signed)
 }
+
+const koreanYear = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', year: 'numeric' })
+
+export function reportDateLabel(value?: string | null) {
+  const day = monthDay(value)
+  if (!day || !value) return null
+  const year = koreanYear.format(new Date(value))
+  return year === koreanYear.format(new Date()) ? day : year + ' ' + day
+}
+
+export function compactMultiple(value: unknown): string {
+  const n = finite(value)
+  return n === null ? '확인 불가' : n.toFixed(1) + '배'
+}
+
+export function compactWonAxis(value: unknown): string {
+  const n = finite(value)
+  if (n === null) return '확인 불가'
+  return Math.abs(n) >= 10_000 ? integerFormat.format(n / 10_000) + '만' : integerFormat.format(n)
+}

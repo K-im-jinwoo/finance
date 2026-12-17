@@ -18,10 +18,11 @@ const routes = [
   { path: '/longterm', label: '장기 모의계좌', compact: '장기', icon: Activity, page: LongTerm },
   { path: '/daytrade', label: '당일 단타', compact: '단타', icon: CandlestickChart, page: Daytrade },
   { path: '/experiments', label: '계산 검증 실험', compact: '실험', icon: FlaskConical, page: Experiments },
-  { path: '/research', label: '통합 리서치 & 차트', compact: '리서치', icon: Search, page: Research },
-  { path: '/swing', label: '테마·스윙 & 성과', compact: '스윙', icon: TrendingUp, page: Swing },
-  { path: '/ops', label: '운영·포트폴리오', compact: '운영', icon: Settings, page: Ops },
+  { path: '/research', label: '종목 리서치', compact: '리서치', icon: Search, page: Research },
+  { path: '/swing', label: '테마·스윙', compact: '스윙', icon: TrendingUp, page: Swing },
+  { path: '/ops', label: '운영 상태', compact: '운영', icon: Settings, page: Ops },
 ]
+const mobilePaths = ['/', '/longterm', '/swing', '/daytrade']
 const phaseBRoutes = new Set(['/research', '/swing', '/ops'])
 
 export function canonicalLocation(url: URL) {
@@ -55,6 +56,11 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
   const [compact, setCompact] = useState(false)
   const [menu, setMenu] = useState(false)
   const main = useRef<HTMLElement>(null)
+  const navigationFrame = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (navigationFrame.current !== null) cancelAnimationFrame(navigationFrame.current)
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -70,11 +76,13 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
   const readOnly = capability?.read_only === true
   const allowedRoutes = capability
     ? routes.filter(route => capability.routes.includes(route.path) && !(readOnly && route.path === '/experiments')) : []
+  const tabs = mobilePaths.flatMap(href => allowedRoutes.filter(route => route.path === href))
+  const more = allowedRoutes.filter(route => route.path === '/research' || route.path === '/ops')
   const pageAllowed = !capability || allowedRoutes.some(route => route.path === path)
   const phaseBUnavailable = phaseBRoutes.has(path) && capability?.phase_b_available === false
   const Page = phaseBUnavailable ? null : active?.page
-  const pnlLabel = pnl === 'krx' ? 'KRX 적/청' : '글로벌 녹/적'
-  const nextPnlLabel = pnl === 'krx' ? '글로벌 녹/적' : 'KRX 적/청'
+  const pnlLabel = pnl === 'krx' ? '상승 빨강' : '상승 초록'
+  const nextPnlLabel = pnl === 'krx' ? '상승 초록' : '상승 빨강'
 
   useEffect(() => {
     document.title = (active?.label ?? '페이지 안내') + ' · Finance'
@@ -84,7 +92,9 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
     const moved = openPath(href)
     setMenu(false)
     if (!moved) return
-    requestAnimationFrame(() => {
+    if (navigationFrame.current !== null) cancelAnimationFrame(navigationFrame.current)
+    navigationFrame.current = requestAnimationFrame(() => {
+      navigationFrame.current = null
       window.scrollTo(0, 0)
       main.current?.focus()
     })
@@ -118,6 +128,7 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
           <header className="global-bar">
             <div className="cluster global-context">
               <span className="mobile-brand">Finance</span>
+              <Badge>모의</Badge>
               {capability?.fixture_mode === 'SYNTHETIC' && <Badge>테스트 데이터</Badge>}
             </div>
             <div className="cluster global-tools">
@@ -127,9 +138,9 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
                 <option value={5}>5초</option><option value={30}>30초</option><option value={0}>일시정지</option>
               </Select>
               <button className="icon-button" aria-label="수동 새로고침" onClick={refresh}><RefreshCw size={18} /></button>
-              <button aria-label={pnlLabel + ' (' + nextPnlLabel + '으로 전환)'} aria-pressed={pnl === 'global'}
+              <button className="pnl-toggle" aria-label={pnlLabel + ' (' + nextPnlLabel + '으로 전환)'} aria-pressed={pnl === 'global'}
                 onClick={() => setPnl(pnl === 'krx' ? 'global' : 'krx')}>
-                <span className="pnl-label">{pnlLabel}</span><span className="compact-label">{pnl === 'krx' ? 'KRX' : '글로벌'}</span>
+                {pnlLabel}
               </button>
               <button className="icon-button" aria-label={theme === 'dark' ? '라이트 테마로 전환' : '다크 테마로 전환'}
                 onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
@@ -143,23 +154,28 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
             {pageAllowed && Page && <PageErrorBoundary key={path}><Page /></PageErrorBoundary>}
             {pageAllowed && !Page && <>
               <h1>{active?.label ?? '페이지를 찾을 수 없습니다'}</h1>
-              {phaseBUnavailable && <p className="notice">이 서버에서 읽기 전용 자료 API를 사용할 수 없습니다.</p>}
+              {phaseBUnavailable && <p className="notice">저장된 자료에 연결할 수 없습니다. 잠시 후 새로고침해 주세요.</p>}
               {!active && <AppLink className="action-link" href="/">통합 홈으로 이동</AppLink>}
             </>}
           </main>
         </div>
-        {allowedRoutes.length > 1 && <nav className="mobile-tabs" aria-label="주요 화면">
-          {navItems(allowedRoutes.filter(route => ['/', '/longterm', '/daytrade', '/research'].includes(route.path)), true)}
-          <button onClick={() => setMenu(true)} aria-expanded={menu}><Menu size={19} aria-hidden="true" />더보기</button>
+        {allowedRoutes.length > 0 && <nav className="mobile-tabs" aria-label="주요 화면">
+          {navItems(tabs, true)}
+          <button onClick={() => setMenu(true)} aria-expanded={menu} aria-haspopup="dialog"
+            aria-current={more.some(route => route.path === path) ? 'page' : undefined}><Menu size={19} aria-hidden="true" />더보기</button>
         </nav>}
         {menu && <Drawer title="대시보드 메뉴" onClose={() => setMenu(false)}>
-          <nav className="primary-nav" aria-label="전체 메뉴">{navItems(allowedRoutes)}</nav>
+          {more.length > 0 && <nav className="primary-nav" aria-label="추가 메뉴">{navItems(more)}</nav>}
+          <label className="mobile-poll">손익 색상
+            <Select value={pnl} onChange={event => setPnl(event.target.value)}>
+              <option value="krx">상승 빨강</option><option value="global">상승 초록</option>
+            </Select>
+          </label>
           <label className="mobile-poll">자동 새로고침 주기
             <Select value={interval} onChange={event => setInterval(Number(event.target.value) as PollInterval)}>
               <option value={5}>5초</option><option value={30}>30초</option><option value={0}>일시정지</option>
             </Select>
           </label>
-          <p className="sidebar-note">모의투자 전용</p>
         </Drawer>}
       </div>
     </CapabilitiesProvider>

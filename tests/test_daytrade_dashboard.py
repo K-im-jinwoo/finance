@@ -119,6 +119,27 @@ class DaytradeBridgeTests(unittest.TestCase):
         self.assertEqual(len(closed), 1)
         with self.assertRaises(sqlite3.ProgrammingError): closed[0].execute("SELECT 1")
 
+    def test_summary_matches_fill_accounting_without_reading_full_event_history(self):
+        self.sample()
+        full = bridge.simulate_sample_daytrade(self.root)
+        with patch.object(bridge, "build_trading_report", side_effect=AssertionError), \
+                patch.object(bridge._ReadOnlyLedger, "snapshot", side_effect=AssertionError):
+            summary = bridge.read_daytrade_report(self.root, summary=True)
+        self.assertIsNone(summary["markdown"])
+        report = summary["report"]
+        for key in ("signals", "judgments", "decisions", "scan_history", "equity_curve", "fills"):
+            self.assertNotIn(key, report)
+        for key in ("sessions", "current_risk", "positions", "data_source", "profile"):
+            self.assertEqual(report[key], full["report"][key])
+        self.assertEqual(summary["recent_cumulative"], full["recent_cumulative"])
+        for key in ("realized_pnl_net", "net_pnl", "return_pct", "completed_trades", "win_rate_pct", "cash"):
+            self.assertEqual(report["account"][key], full["report"]["account"][key])
+        recent = summary["recent_cumulative"]
+        self.assertEqual(recent["sessions_counted"], 1)
+        self.assertEqual((recent["total_net_pnl"], recent["total_return_pct"]), ("91159.2040", "0.91159204"))
+        self.assertEqual((recent["completed_trades"], recent["wins"], recent["losses"]), (2, 1, 1))
+        self.assertFalse(recent["source_mixed"])
+
     def test_src_only_pythonpath_from_foreign_cwd_loads_canonical_engine(self):
         code = "import json,stock_assistant; print(json.dumps(stock_assistant.__file__))"
         # Import the bridge first: no bootstrap and no engine/src in PYTHONPATH.

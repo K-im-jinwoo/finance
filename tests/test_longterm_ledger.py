@@ -104,6 +104,11 @@ class LongTermLedgerTests(unittest.TestCase):
         result = self.ledger.refresh(now=at(16))
         self.assertEqual(len(result["fills"]), 2)
 
+    def test_overview_uses_first_recommendation_action(self):
+        self.report(10, [row(1, risk_penalty="1"), row(2)])
+        self.ledger.initialize(now=at(10))
+        self.assertEqual(self.ledger.overview()["latest_recommendation_action"], "RISK_BLOCKED")
+
     def test_risk_cancels_pending_and_exit_funds_buy_with_slot(self):
         self.report(10, [row(i) for i in range(1, 6)])
         self.ledger.initialize(now=at(10))
@@ -114,6 +119,7 @@ class LongTermLedgerTests(unittest.TestCase):
                                     row(3, "VERIFY_PENDING"), row(4, "WATCH"), row(5, "EXCLUDED")])
         result = self.ledger.refresh(now=at(11))
         self.assertEqual([item["side"] for item in result["pending"]], ["SELL", "SELL", "BUY"])
+        self.assertEqual((result["pending_sell_count"], result["risk_exit_count"]), (2, 2))
         statuses = {item["symbol"]: item["review_status"] for item in result["positions"]}
         self.assertEqual(statuses["000003"], "REVIEW_REQUIRED")
         self.assertEqual(statuses["000004"], "HOLD_NO_EXIT_TRIGGER")
@@ -266,6 +272,7 @@ class LongTermLedgerTests(unittest.TestCase):
         self.bar(14, 1, "75000")
         result = self.ledger.refresh(now=at(14))
         self.assertEqual([o["reason"] for o in result["pending"]], ["MA20_TREND_BREAK"])
+        self.assertEqual((result["trend_exit_count"], result["risk_exit_count"]), (1, 0))
         self.assertEqual(result["positions"][0]["review_status"], "EXIT_MA20_BREAK")
         self.assertEqual(self.ledger.refresh(now=at(14)), result)
         self.bar(15, 1, "74000")
@@ -307,6 +314,7 @@ class LongTermLedgerTests(unittest.TestCase):
             for position in state["positions"].values():
                 del position["ma60_armed"]
             self.ledger._save(db, state)
+        self.assertEqual([p["ma60_armed"] for p in self.ledger.account()["positions"]], [None, None])
         for i in (1, 2):
             self.bar(12, i, "95000")
         result = self.ledger.refresh(now=at(12))
@@ -376,8 +384,17 @@ class LongTermLedgerTests(unittest.TestCase):
         self.assertEqual([(o["symbol"], o["reason"]) for o in result["pending"]],
                          [("000002", "REBALANCE_WATCH_ROTATION"), ("000006", "BUY_RECOMMENDATION")])
         self.assertEqual(result["positions"][1]["review_status"], "EXIT_REBALANCE_ROTATION")
+        self.assertEqual(result["positions"][1]["held_sessions"], 20)
+        for view in (result, self.ledger.overview()):
+            self.assertEqual([view[k] for k in ("pending_sell_count", "risk_exit_count", "trend_exit_count",
+                                               "rotation_exit_count", "cancelled_buy_count")], [1, 0, 0, 1, 1])
+            self.assertEqual(view["latest_recommendation_action"], "BUY_QUEUED")
+        sell_id = result["pending"][0]["id"]
         self.assertEqual(self.ledger.refresh(now=at(22)), result)
         result = self.ledger.refresh(now=at(23))
+        sale = result["trades"][-2]
+        self.assertEqual((sale["order_id"], sale["signal_reason"], sale["signal_date"]),
+                         (sell_id, "REBALANCE_WATCH_ROTATION", "2026-11-22"))
         self.assertEqual([(f["side"], f["symbol"]) for f in result["fills"][-2:]],
                          [("SELL", "000002"), ("BUY", "000006")])
         self.assertEqual(result["position_count"], 5)

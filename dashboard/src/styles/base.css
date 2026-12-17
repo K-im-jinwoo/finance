@@ -7,13 +7,14 @@ body {
   color: var(--text-primary);
   word-break: keep-all;
   overflow-wrap: break-word;
+  font: 400 0.9375rem/1.6 var(--font-ui);
   font-variant-numeric: tabular-nums;
-  font: 400 15px/1.6 var(--font-ui);
 }
 h1, h2, h3, p, ul, dl, figure, pre { margin: 0; }
-h1 { font: 700 28px/1.25 var(--font-ui); }
-h2 { font: 650 17px/1.35 var(--font-ui); }
-h3 { font: 600 15px/1.4 var(--font-ui); }
+h1, h2, h3 { text-wrap: balance; }
+h1 { font: 700 1.75rem/1.25 var(--font-ui); }
+h2 { font: 650 1.0625rem/1.35 var(--font-ui); }
+h3 { font: 600 0.9375rem/1.4 var(--font-ui); }
 a { color: var(--accent-text); text-underline-offset: 0.18em; }
 a:hover { color: var(--text-primary); }
 button, input, select, summary { font: inherit; }
@@ -26,7 +27,7 @@ button, select, input {
   color: var(--text-primary);
 }
 button { white-space: nowrap; padding: var(--space-1) var(--space-3); }
-input { min-width: 0; padding: var(--space-1) var(--space-3); }
+input { caret-color: var(--accent-text); min-width: 0; padding: var(--space-1) var(--space-3); }
 input::placeholder { color: var(--text-secondary); opacity: 1; }
 .select-control {
   display: inline-grid;
@@ -113,6 +114,7 @@ code, pre, .mono { font-family: var(--font-ui); font-variant-numeric: tabular-nu
 @media (max-width: 1023px) {
   body, input, select { font-size: 16px; }
   :root { --control-height: 44px; }
+  a { display: inline-flex; align-items: center; min-height: 44px; }
   summary { min-height: 44px; align-content: center; }
 }
 @media (forced-colors: active) {

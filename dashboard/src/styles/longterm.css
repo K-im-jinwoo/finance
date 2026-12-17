@@ -25,4 +25,7 @@
 
 @media (max-width: 767px) {
   .longterm-actions { margin-inline-start: 0; }
+  .longterm-page .table-sticky-col tbody th > a { white-space: normal; }
+  .longterm-page .summary-line > span + span::before { content: none; }
+  .longterm-page .summary-line { gap: var(--space-1) var(--space-4); }
 }

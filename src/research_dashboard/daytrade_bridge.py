@@ -31,6 +31,7 @@ from stock_assistant.daytrade.stream import run_observed_stream
 
 SESSION_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 RECENT_SESSIONS = 10
+DAILY_EQUITY_SESSIONS = 60
 REPORT_ERRORS = (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, LookupError, AttributeError, sqlite3.Error)
 CONFIG_KEYS = {
     "quality": ("candle_max_age_seconds", "quote_max_age_seconds", "ranking_max_age_seconds"),
@@ -240,14 +241,17 @@ def _daily_result(day, report):
     trades = report.get("completed_trades", [])
     pnl = Decimal(account["realized_pnl_net"])
     capital = Decimal(account["initial_capital"])
+    final_eq = account.get("final_equity")
+    ending = Decimal(final_eq) if final_eq is not None else capital + pnl
     return {"date": day, "data_source": report["data_source"],
             "realized_pnl_net": str(pnl), "initial_capital": str(capital),
+            "ending_equity": str(ending),
             "return_pct": str(pnl * 100 / capital), "completed_trades": account["completed_trades"],
             "wins": account.get("wins", sum(Decimal(t["realized_pnl"]) > 0 for t in trades)),
             "losses": account.get("losses", sum(Decimal(t["realized_pnl"]) < 0 for t in trades))}
 
 
-def _recent_days(root, report):
+def _recent_days(root, report, *, limit=RECENT_SESSIONS):
     if len(report["sessions"]) != 1:
         return []
     day = next(iter(report["sessions"]))
@@ -265,7 +269,7 @@ def _recent_days(root, report):
     except (OSError, ValueError, RuntimeError):
         return days
     for date in earlier:
-        if len(days) == RECENT_SESSIONS:
+        if len(days) == limit:
             break
         try:
             session = _session_root(daily, date)
@@ -277,16 +281,28 @@ def _recent_days(root, report):
     return days
 
 
-def _recent_cumulative(root, report):
-    days = _recent_days(root, report)
+def _recent_cumulative(root, report, *, days=None):
+    recent = list(days[:RECENT_SESSIONS]) if days is not None else _recent_days(root, report)
     # The daemon carries closing cash forward. Use the oldest opening balance once.
-    total = sum((Decimal(d["realized_pnl_net"]) for d in days), Decimal(0))
-    capital = Decimal(days[-1]["initial_capital"]) if days else None
-    return {"days": days, "sessions_counted": len(days),
-            "source_mixed": len({d["data_source"] for d in days}) > 1,
+    total = sum((Decimal(d["realized_pnl_net"]) for d in recent), Decimal(0))
+    capital = Decimal(recent[-1]["initial_capital"]) if recent else None
+    return {"days": recent, "sessions_counted": len(recent),
+            "source_mixed": len({d["data_source"] for d in recent}) > 1,
             "total_net_pnl": str(total),
             "total_return_pct": str(total * 100 / capital) if capital else None,
-            **{k: sum(d[k] for d in days) for k in ("completed_trades", "wins", "losses")}}
+            **{k: sum(d[k] for d in recent) for k in ("completed_trades", "wins", "losses")}}
+
+
+def _daily_equity_series(days):
+    ordered = list(reversed(days))
+    peak = Decimal(ordered[0]["initial_capital"]) if ordered else None
+    series = []
+    for item in ordered:
+        ending = Decimal(item["ending_equity"])
+        peak = ending if peak is None else max(peak, ending)
+        drawdown = str((ending - peak) * 100 / peak) if peak and peak > 0 else None
+        series.append({**item, "drawdown_pct": drawdown})
+    return series
 
 
 def _read_report(root, *, dated, summary):
@@ -314,7 +330,11 @@ def _read_report(root, *, dated, summary):
 def read_daytrade_report(root, *, dated=False, summary=False):
     result = _read_report(root, dated=dated, summary=summary)
     if result["present"]:
-        result["recent_cumulative"] = _recent_cumulative(root, result["report"])
+        limit = RECENT_SESSIONS if summary else DAILY_EQUITY_SESSIONS
+        days = _recent_days(root, result["report"], limit=limit)
+        result["recent_cumulative"] = _recent_cumulative(root, result["report"], days=days)
+        if not summary:
+            result["daily_equity"] = _daily_equity_series(days)
     return result
 
 

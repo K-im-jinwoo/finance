@@ -8,8 +8,8 @@ import { EquityDrawdownChart } from '../components/Charts'
 import { Badge, Empty, MetricGrid, Panel, Pnl, ResourceState, Skeleton, SummaryMoney, Table, Select } from '../components/ui'
 import { finite, kst, money, numeric, percent, spreadText, summaryMoney, turnoverText } from '../utils/formatters'
 import { evidenceLabel, labelForCode, readableLog } from '../utils/labels'
-import { equityPoints, groupHistory, labelFor, reasonsFor, rejectedReasons, symbolLabel } from './daytradeData'
-import type { Amount, DaytradeData, DaytradeReport, RecentCumulative, Scan } from './daytradeData'
+import { dailyEquityPoints, equityPoints, groupHistory, labelFor, reasonsFor, rejectedReasons, symbolLabel } from './daytradeData'
+import type { Amount, DailyEquityPoint, DaytradeData, DaytradeReport, RecentCumulative, Scan } from './daytradeData'
 
 function Disclosure({ summary, render }: { summary: string; render: () => ReactNode }) {
   const [opened, setOpened] = useState(false)
@@ -104,20 +104,68 @@ function DaytradeMetrics({ report }: { report: DaytradeReport }) {
   ]} />
 }
 
-function Cumulative({ recent }: { recent: RecentCumulative }) {
-  return <Panel title="일자별 누적 성과">
+function Cumulative({ recent, dailyEquity }: { recent: RecentCumulative; dailyEquity?: DailyEquityPoint[] }) {
+  const fullSeries = useMemo(() => {
+    if (dailyEquity?.length) return dailyEquity
+    return [...recent.days].reverse()
+  }, [dailyEquity, recent.days])
+  const hasExtended = fullSeries.length > recent.days.length
+  const [range, setRange] = useState<'all' | 'recent'>('all')
+  const visible = useMemo(() => (
+    range === 'recent' && hasExtended ? fullSeries.slice(-recent.days.length) : fullSeries
+  ), [range, hasExtended, fullSeries, recent.days.length])
+  const chartPoints = useMemo(() => dailyEquityPoints(visible), [visible])
+  const summary = useMemo(() => {
+    if (range === 'recent' || !hasExtended) {
+      return {
+        sessions: recent.sessions_counted,
+        netPnl: finite(recent.total_net_pnl),
+        returnPct: finite(recent.total_return_pct),
+        trades: recent.completed_trades,
+        wins: recent.wins,
+        losses: recent.losses,
+        mixed: recent.source_mixed,
+      }
+    }
+    const netPnl = visible.reduce((acc, item) => acc + (finite(item.realized_pnl_net) ?? 0), 0)
+    const firstCapital = finite(visible[0]?.initial_capital)
+    const returnPct = firstCapital && firstCapital > 0 ? netPnl * 100 / firstCapital : null
+    return {
+      sessions: visible.length,
+      netPnl,
+      returnPct,
+      trades: visible.reduce((acc, item) => acc + item.completed_trades, 0),
+      wins: visible.reduce((acc, item) => acc + item.wins, 0),
+      losses: visible.reduce((acc, item) => acc + item.losses, 0),
+      mixed: new Set(visible.map(item => item.data_source)).size > 1,
+    }
+  }, [range, hasExtended, recent, visible])
+  const minDrawdown = useMemo(() => {
+    const values = chartPoints.map(p => p.drawdown).filter((v): v is number => v != null)
+    return values.length ? Math.min(...values) : null
+  }, [chartPoints])
+  const tableRows = useMemo(() => [...visible].reverse(), [visible])
+  return <Panel title="일자별 자산 추이 및 누적 성과" actions={hasExtended ? <div className="cluster" role="group" aria-label="일자별 자산 기간">
+    <button aria-pressed={range === 'all'} onClick={() => setRange('all')}>전체 ({fullSeries.length}거래일)</button>
+    <button aria-pressed={range === 'recent'} onClick={() => setRange('recent')}>최근 {recent.days.length}거래일</button>
+  </div> : undefined}>
     <div className="cluster">
-      <strong>최근 {recent.sessions_counted}거래일 실현손익 <WonPnl amount={recent.total_net_pnl} /></strong>
-      <Pnl value={finite(recent.total_return_pct)} format={percent} />
-      <span>매도 완료 {recent.completed_trades}회 · {recent.wins}승 {recent.losses}패</span>
+      <strong>{range === 'all' && hasExtended ? `전체 ${summary.sessions}거래일` : `최근 ${summary.sessions}거래일`} 실현손익 <WonPnl amount={summary.netPnl} /></strong>
+      <Pnl value={summary.returnPct} format={percent} />
+      <span>매도 완료 {summary.trades}회 · {summary.wins}승 {summary.losses}패</span>
+      {minDrawdown !== null && <span>최대 낙폭 {percent(minDrawdown)}</span>}
     </div>
-    {recent.source_mixed && <p className="notice notice-warn">서로 다른 시세 출처가 섞인 합계입니다. 거래일별 출처를 확인하세요.</p>}
+    {summary.mixed && <p className="notice notice-warn">서로 다른 시세 출처가 섞인 합계입니다. 거래일별 출처를 확인하세요.</p>}
+    {chartPoints.some(point => point.equity !== null) &&
+      <EquityDrawdownChart label="일자별 단타 평가자산" points={chartPoints} />}
     <Disclosure summary="거래일별 실현손익 보기" render={() =>
-      <Table stickyFirstColumn label="일자별 단타 성과" columns={['거래일', '출처', '실현손익', '수익률', '매도 완료', '승패']}>
-        {recent.days.map(day => <tr key={day.date}>
-          <th scope="row">{day.date}</th><td>{evidenceLabel(day.data_source) ?? '출처 미기록'}</td>
+      <Table stickyFirstColumn label="일자별 단타 성과" columns={['거래일', '마감 자산', '실현손익', '수익률', '매도 완료', '승패', '출처']}>
+        {tableRows.map(day => <tr key={day.date}>
+          <th scope="row">{day.date}</th>
+          <td className="mono">{day.ending_equity != null ? money(day.ending_equity) : '—'}</td>
           <td><WonPnl amount={day.realized_pnl_net} /></td><td>{percent(day.return_pct)}</td>
           <td>{day.completed_trades}회</td><td>{day.wins}승 {day.losses}패</td>
+          <td>{evidenceLabel(day.data_source) ?? '출처 미기록'}</td>
         </tr>)}
       </Table>} />
   </Panel>
@@ -345,9 +393,9 @@ export default function Daytrade() {
   const recent = report?.recent_cumulative ?? data?.recent_cumulative
   const sessionDay = date ?? Object.keys(report?.sessions ?? {}).sort().at(-1)
   const eligible = dates.filter(day => !sessionDay || day <= sessionDay)
-  const history = recent?.sessions_counted ? <Cumulative recent={recent} />
+  const history = recent?.sessions_counted ? <Cumulative recent={recent} dailyEquity={data?.daily_equity} />
     : eligible.length ? <DaytradeHistory key={eligible.slice(0, 5).join(',')} dates={eligible} />
-      : <Panel title="일자별 누적 성과"><Empty>집계할 거래일별 원장이 없습니다.</Empty></Panel>
+      : <Panel title="일자별 자산 추이 및 누적 성과"><Empty>집계할 거래일별 원장이 없습니다.</Empty></Panel>
 
   async function startSample() {
     if (date !== null || busy || capability?.read_only !== false || !data?.sample_available || data.present) return

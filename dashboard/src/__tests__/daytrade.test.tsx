@@ -173,11 +173,34 @@ it('shows the carried history, separated live source, all rejections and grouped
   expect(signals.getAllByText(/거래량 급증 부족 · 매수 잔량 부족/)).toHaveLength(5)
   fireEvent.click(signals.getByRole('button', { name: /더보기/ }))
   expect(signals.getAllByRole('listitem')).toHaveLength(6)
-  const history = screen.getByRole('region', { name: '일자별 누적 성과' })
+  const history = screen.getByRole('region', { name: '일자별 자산 추이 및 누적 성과' })
   expect(history.textContent).toContain('52,000원')
   expect(history.textContent).toContain('2승 1패')
   expect(history.textContent).toContain('서로 다른 시세 출처')
   await open(screen.getByText('거래일별 실현손익 보기'))
   expect(within(history).getByText('2026-11-24')).toBeTruthy()
   expect(api).toHaveBeenCalledTimes(1)
+})
+
+it('renders a daily equity and drawdown chart with full and recent range toggle', async () => {
+  const daily_equity = [
+    { date: '2026-11-20', data_source: 'LIVE_RECORDED', initial_capital: '10000000', ending_equity: '9800000', realized_pnl_net: '-200000', return_pct: '-2', drawdown_pct: '-2', completed_trades: 2, wins: 0, losses: 2 },
+    { date: '2026-11-23', data_source: 'LIVE_RECORDED', initial_capital: '9800000', ending_equity: '9950000', realized_pnl_net: '150000', return_pct: '1.53', drawdown_pct: '-0.5', completed_trades: 1, wins: 1, losses: 0 },
+    { date: '2026-11-24', data_source: 'LIVE_RECORDED', initial_capital: '9950000', ending_equity: '10120000', realized_pnl_net: '170000', return_pct: '1.71', drawdown_pct: '0', completed_trades: 2, wins: 2, losses: 0 },
+  ]
+  setup(true, {
+    present: true, sample_available: false, report, daily_equity,
+    recent_cumulative: {
+      sessions_counted: 2, source_mixed: false, wins: 3, losses: 0, completed_trades: 3,
+      total_net_pnl: '320000', total_return_pct: '3.26',
+      days: [...daily_equity.slice(1)].reverse(),
+    },
+  })
+  const history = await screen.findByRole('region', { name: '일자별 자산 추이 및 누적 성과' })
+  expect(within(history).getByRole('group', { name: '일자별 단타 평가자산' })).toBeTruthy()
+  expect(history.textContent).toContain('전체 3거래일 실현손익')
+  expect(history.textContent).toContain('120,000원')
+  fireEvent.click(within(history).getByRole('button', { name: '최근 2거래일' }))
+  expect(history.textContent).toContain('최근 2거래일 실현손익')
+  expect(history.textContent).toContain('320,000원')
 })

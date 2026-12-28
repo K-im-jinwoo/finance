@@ -3,6 +3,7 @@ import { useResource } from '../api/client'
 import { unavailableReason } from '../api/phaseB'
 import type { Presence, ReportList, ReportSummary } from '../api/phaseB'
 import { AppLink } from '../components/AppLink'
+import { ChartReadings, type Readings } from '../components/ChartReadings'
 import { CandlestickChart } from '../components/CandlestickChart'
 import type { CandleBar } from '../components/CandlestickChart'
 import { Badge, Drawer, Empty, MetricGrid, Panel, Pnl, ResourceState, Skeleton, Table, Select } from '../components/ui'
@@ -37,9 +38,9 @@ type TradePlan = {
   grade_label?: string; reasons?: string[]; annotations?: string[]
   breakout_price?: number | null; support_price?: number | null; stop_loss?: number | null
 }
-type ChartResponse = Presence & {
+type ChartResponse = Presence & Readings & {
   bars?: CandleBar[]; support?: number[]; resistance?: number[]; analysis_available?: boolean
-  analysis?: { trade_plan?: TradePlan; patterns?: { primary?: { name_ko?: string } | null } } | null
+  analysis?: { trade_plan?: TradePlan } | null
   technical?: { methods?: { code: string; name: string; reading: string; limit: string }[]; limits?: string[] } | null
 }
 
@@ -155,6 +156,7 @@ function ResearchChart({ row, reportId }: { row: Evaluation; reportId: string })
       ? <CandlestickChart bars={data.bars} support={data.support} resistance={data.resistance} />
       : <Empty>{researchUnavailable(data.reason, missingReasons.BARS_NOT_FOUND)}</Empty>)}
     {data?.present && data.analysis_available === false && <p className="muted">상세 기술 판독에 필요한 일봉이 부족합니다.</p>}
+    {data?.present && <ChartReadings {...data} />}
     {plan && <div className="stack">
       <p><strong>{evidenceText(plan.grade_label, '차트 판독')}</strong>
         {data?.analysis?.patterns?.primary?.name_ko && <> · {data.analysis.patterns.primary.name_ko}</>}

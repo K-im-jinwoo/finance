@@ -1,4 +1,5 @@
 import type { MouseEvent } from 'react'
+import { MarketBriefings } from '../components/MarketBriefings'
 import { ArrowUpRight } from 'lucide-react'
 import { useCapabilities, useResource } from '../api/client'
 import type { Presence, ReportList } from '../api/phaseB'
@@ -116,6 +117,7 @@ export default function Overview() {
       </nav>
       <ResourceState loading={false} error={research.error} />
     </section>
+    {phaseB && <MarketBriefings />}
     <div className="workspace-grid overview-grid">
       <article className="overview-card">
         <header className="section-header"><h2>장기 모의계좌</h2>

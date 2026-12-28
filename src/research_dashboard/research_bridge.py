@@ -6,7 +6,7 @@ import math
 import re
 
 from stock_assistant.candidate_charts import technical_analysis
-from stock_assistant.chart_analysis import _sma_series, compute_full_chart_analysis
+from stock_assistant.chart_analysis import _sma_series, compute_full_chart_analysis, trading_value
 from stock_assistant.financial_research import WEIGHTS
 from stock_assistant.indicators import price_features, wilder_atr
 from stock_assistant.models import to_json_value
@@ -229,6 +229,7 @@ def _chart(root, report, candidate, symbol):
     return {
         "present": True, "report_id": report["report_id"], "symbol": symbol,
         "as_of": report["as_of"], "price_session": session.isoformat(),
+        "trading_value": analysis["trading_value"] if full else trading_value(bars),
         "bars": _chart_bars(bars, analysis, history[:-_DISPLAY_BARS]),
         "support": levels.get("supports", []), "resistance": levels.get("resistances", []),
         "analysis": analysis, "technical": technical, "analysis_available": full,

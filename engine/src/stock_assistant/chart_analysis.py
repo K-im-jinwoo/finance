@@ -464,6 +464,13 @@ def _candle_pattern(bars: list[OHLCV]) -> dict[str, Any]:
     elif body >= rng * 0.7 and c < o and (prev is None or (c / max(1e-9, float(prev.close)) - 1.0) <= -0.03):
         pattern = "LONG_BEAR"
 
+    trio = bars[-3:]
+    for sign, code in ((1, "THREE_WHITE_SOLDIERS"), (-1, "THREE_BLACK_CROWS")):
+        if (len(trio) == 3 and all(0 < b.high - b.low <= 2 * sign * (b.close - b.open) for b in trio)
+                and all(sign * (b.close - a.close) > 0 and min(a.open, a.close) <= b.open <= max(a.open, a.close)
+                        for a, b in zip(trio, trio[1:]))):
+            pattern = code
+
     gap_pct = None
     if prev is not None and float(prev.close) > 0:
         gap_pct = ((o / float(prev.close)) - 1.0) * 100.0
@@ -576,6 +583,83 @@ def _detect_trendlines(
                 }
 
     return {"support_line": support_line, "resistance_line": resistance_line}
+
+
+def trading_value(bars: list[OHLCV]) -> dict[str, Any]:
+    """Estimate from chronological bars. Never include the current session in its baseline."""
+    values = [float(bar.close * bar.volume) for bar in bars[-61:]]
+    current = values[-1] if values else None
+    periods = []
+    for days in (5, 20, 60):
+        average = sum(values[-days-1:-1]) / days if len(values) > days else None
+        periods.append({"days": days, "average": _r(average),
+                        "ratio": _r(current / average, 4) if average else None})
+    return {"basis": "CLOSE_X_VOLUME", "current": _r(current), "periods": periods}
+
+
+def _additional_patterns(highs, lows, closes, swing_highs, swing_lows):
+    """Supplemental readings only. Keep the original trade-plan scoring unchanged."""
+    n, close = len(closes), closes[-1]
+    found = []
+
+    def add(code, name, start, ceiling, floor, bearish=False):
+        if floor <= 0 or ceiling <= floor or (close > ceiling if bearish else close < floor):
+            return
+        status = "FORMING"
+        if bearish and close < floor:
+            status = "BREAKDOWN"
+        elif not bearish and close > ceiling:
+            status = "BREAKOUT"
+        found.append({"code": code, "name_ko": name, "status": status,
+                      "bias": "BEARISH" if bearish else "BULLISH",
+                      "start_idx": start, "end_idx": n - 1,
+                      "breakout_price": _r(ceiling), "support_price": _r(floor)})
+
+    for pivots, top in ((swing_lows, False), (swing_highs, True)):
+        if len(pivots) < 3:
+            continue
+        (a, left), (b, middle), (c, right) = pivots[-3:]
+        if a < n - 85 or c < n - 20 or min(b-a, c-b) < 6:
+            continue
+        if top:
+            neck = [min(lows[a+1:b]), min(lows[b+1:c])]
+            if (max(left, right) <= min(left, right) * 1.04 and middle > max(left, right) * 1.05
+                    and max(neck) < min(left, right) * .97):
+                add("HEAD_AND_SHOULDERS", "헤드앤숄더", a, right, min(neck), True)
+        else:
+            base = max(left, middle, right)
+            rims = [max(highs[a+1:b]), max(highs[b+1:c])]
+            if base <= min(left, middle, right) * 1.035 and min(rims) >= base * 1.05:
+                add("TRIPLE_BOTTOM", "삼중바닥", a, max(rims), min(left, middle, right))
+
+    # Compare the envelopes of three successive ten-session blocks.
+    blocks = [slice(i, i+10) for i in range(n-31, n-1, 10)]
+    u, v, w = [max(highs[s]) for s in blocks]
+    x, y, z = [min(lows[s]) for s in blocks]
+    if u < v < w and x < y < z and w > u * 1.04 and abs((w-u)-(z-x)) <= (w-u)*.3:
+        add("ASCENDING_CHANNEL", "상승채널", n-31, w, z)
+    if u > v > w and x > y > z and 0 < w-z < (v-y) < u-x and w-z <= (u-x)*.75:
+        add("FALLING_WEDGE", "하락쐐기", n-31, w, z)
+
+    peak = max(closes[-11:-2])
+    mean = sum(closes[-20:]) / 20
+    if (mean > sum(closes[-40:-20])/20 * 1.03 and peak >= mean*1.05
+            and mean*.97 <= closes[-2] <= mean*1.03 and closes[-2] < close < peak):
+        add("PULLBACK", "눌림목", n-20, peak, mean*.97)
+
+    pole = closes[-8] - closes[-18]
+    flag = closes[-8:-1]
+    if (pole > closes[-18]*.12 and max(flag)-min(flag) <= pole*.45
+            and flag[0] == max(flag) and flag[-1] < flag[0]):
+        add("BULL_FLAG", "깃발", n-18, max(flag), min(flag))
+
+    # Require a sustained rounded trough, excluding a one-session V reversal.
+    arc = [sum(closes[i:i+7])/7 for i in range(n-50, n-1, 7)]
+    if (arc[0] > arc[1] > arc[2] > arc[3] < arc[4] < arc[5] < arc[6]
+            and max(arc[2:5]) <= arc[3]*1.04 and min(arc[0], arc[6]) >= arc[3]*1.08
+            and close >= arc[0]*.95):
+        add("ROUNDING_BOTTOM", "U자바닥", n-50, max(highs[-50:-43]), min(lows[-50:]))
+    return found
 
 
 def _detect_patterns(
@@ -834,7 +918,7 @@ def _detect_patterns(
 
     detected.sort(key=lambda item: item["priority"], reverse=True)
     primary = detected[0] if detected else None
-    return {"primary": primary, "detected": detected[:3]}
+    return {"primary": primary, "detected": detected}
 
 
 GRADE_LABELS_KO = {
@@ -980,7 +1064,7 @@ def _build_trade_plan(
 
 
 def compute_full_chart_analysis(bars: list[OHLCV]) -> dict[str, Any]:
-    """Compute multi-indicator chart analysis, 6 classic patterns, trendlines, and trade plan."""
+    """Compute multi-indicator chart analysis, chart and candle patterns, trendlines, and trade plan."""
     ordered = sorted(bars, key=lambda b: b.trade_date)
     if len(ordered) < 61:
         raise ValueError("full chart analysis requires at least 61 daily bars")
@@ -1006,7 +1090,9 @@ def compute_full_chart_analysis(bars: list[OHLCV]) -> dict[str, Any]:
     trade_plan = _build_trade_plan(
         closes[-1], ma, bb, rsi, macd, ichi, sr, vp, patterns, volume_ratio,
     )
+    patterns["detected"].extend(_additional_patterns(highs, lows, closes, swing_highs, swing_lows))
     return {
+        "trading_value": trading_value(ordered),
         "bars_count": len(ordered),
         "session": ordered[-1].trade_date.isoformat(),
         "moving_averages": ma,
@@ -1037,6 +1123,7 @@ def summarize_for_committee(analysis: dict[str, Any]) -> dict[str, Any]:
     return {
         "bars_count": analysis["bars_count"],
         "session": analysis["session"],
+        "trading_value": analysis.get("trading_value"),
         "trade_plan": analysis.get("trade_plan"),
         "primary_pattern": patterns.get("primary"),
         "detected_patterns": [

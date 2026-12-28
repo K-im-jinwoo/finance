@@ -19,6 +19,7 @@ from .phase_b_db import DB_ERRORS
 from .oracle_bridge import HermesLiveWorker
 from .daytrade_bridge import list_daytrade_sessions, read_daytrade_report, read_daytrade_session, simulate_sample_daytrade
 from .ops_bridge import get_ops_overview
+from .briefing_bridge import market_briefings
 from .research_bridge import get_research_chart, get_research_report, list_research_reports
 from .swing_bridge import get_performance, get_swing_report, list_swing_reports
 
@@ -237,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def phase_b_data(self, path, query):
         root = self.server.root
+        if path == "/api/research/briefings":
+            return market_briefings(root)
         if path == "/api/research/reports":
             return list_research_reports(root)
         match = re.fullmatch(r"/api/research/reports/([^/]+)", path)

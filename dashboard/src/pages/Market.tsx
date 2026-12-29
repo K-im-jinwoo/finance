@@ -1,10 +1,17 @@
 import { useRef, useState } from 'react'
 import { unavailableReason } from '../api/phaseB'
 import {
-  BriefingHeader, headline, Issues, phaseKeys, phases, useBriefings, type Briefing, type Phase,
+  BriefingHeader, headline, Issues, markets, phaseKeys, phases, useBriefings, type Briefing, type MarketKey, type Phase,
 } from '../components/MarketBriefings'
-import { Empty, Panel, Pnl, ResourceState, Table } from '../components/ui'
-import { kst, percent, turnoverText } from '../utils/formatters'
+import { ThemeMap, type ThemeSummary } from '../components/ThemeMap'
+import { Badge, Empty, Panel, Pnl, ResourceState, Table } from '../components/ui'
+import { kst, numeric, percent, summaryMoney, turnoverText } from '../utils/formatters'
+
+const sessionDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+const dayOf = (item: Briefing) => sessionDate.format(new Date(item.as_of))
+const checks = { PRE_MARKET: '오늘 체크할 것', INTRADAY: '마감까지 볼 것', CLOSE: '내일 볼 것' }
 
 const rankings = [
   ['gainers', '상승 상위'], ['turnover', '거래대금 상위'], ['losers', '하락 상위'],
@@ -28,13 +35,231 @@ function Movers({ movers }: { movers: NonNullable<Briefing['movers']> }) {
   </Panel>
 }
 
+function UsMarket({ item }: { item: Briefing }) {
+  const snapshot = item.us_market
+  if (!snapshot?.present) return null
+  return <Panel title="간밤 미국장" actions={<time className="muted" dateTime={snapshot.as_of}>{kst(snapshot.as_of)} KST</time>}>
+    <div className="market-indices">
+      {snapshot.indices.map(index => <div key={index.code} className="market-entry">
+        <span className="muted">{index.name}</span>
+        <div className="cluster"><strong>{numeric(index.value)}</strong><Pnl value={index.change_pct} format={percent} /></div>
+      </div>)}
+    </div>
+    {!!snapshot.featured.length && <div className="cluster" aria-label="미국 특징주">
+      {snapshot.featured.map(stock => <Badge key={stock.symbol}>{stock.name} <Pnl value={stock.change_pct} format={percent} /></Badge>)}
+    </div>}
+  </Panel>
+}
+
+const marketTitles = { PRE_MARKET: '어제 국장', INTRADAY: '지금 시장', CLOSE: '오늘 시장' }
+const marketKeys = Object.keys(markets) as MarketKey[]
+const buyGroups = [
+  ['foreign_top_buys', '외국인 순매수 TOP 3'], ['institution_top_buys', '기관 순매수 TOP 3'],
+  ['dual_buys', '외국인·기관 쌍끌이 종목'],
+] as const
+
+function ThemeLeaders({ themes }: { themes: ThemeSummary }) {
+  return <>
+    <span className="muted">{themes.session} · 분류 종목 동일가중 평균</span>
+    {([['강한 테마', themes.strong_themes], ['약한 테마', themes.weak_themes]] as const).map(([label, rows]) =>
+      <div className="cluster" key={label}>
+        <h3>{label}</h3>
+        {rows.length ? rows.map(row =>
+          <Badge key={row.theme}>{row.theme} <Pnl value={row.avg_change_pct} format={percent} /></Badge>
+        ) : <span className="muted">해당 테마 없음</span>}
+      </div>)}
+  </>
+}
+
+function DomesticMarket({ item }: { item: Briefing }) {
+  const overview = item.market_overview
+  const themes = item.phase === 'PRE_MARKET' && item.theme_summary?.present
+    ? <ThemeLeaders themes={item.theme_summary} /> : null
+  if (!overview?.present) return themes && <Panel title={marketTitles[item.phase]}>{themes}</Panel>
+  const flows = marketKeys.filter(key => overview.investor_flow[key])
+  return <Panel title={marketTitles[item.phase]} actions={<span className="muted">{overview.session} 거래일 · {kst(overview.as_of)} KST 관측</span>}>
+    <div className="market-indices">
+      {marketKeys.map(key => {
+        const index = overview[key]
+        return index && <div className="market-entry" key={key}>
+          <div className="cluster">
+            <h3>{markets[key]}</h3>
+            {index.as_of && <time className="muted" dateTime={index.as_of}>{kst(index.as_of).slice(-5)} KST 시세</time>}
+          </div>
+          <div className="cluster"><strong>{numeric(index.value)}</strong><Pnl value={index.change_pct} format={percent} /></div>
+          <div className="cluster muted">종목 평균 <Pnl value={index.equal_avg_pct} format={percent} emptyText="자료 없음" /></div>
+        </div>
+      })}
+    </div>
+    {!!flows.length && <>
+      <h3>투자자별 순매수</h3>
+      <Table label="투자자별 순매수" columns={['시장', '외국인', '기관', '개인']} numericColumns={[1, 2, 3]}>
+        {flows.map(key => <tr key={key}>
+          <td>{markets[key]}</td>
+          {(['foreign', 'institution', 'retail'] as const).map(investor =>
+            <td key={investor}><Pnl value={overview.investor_flow[key]?.[investor]} format={summaryMoney} emptyText="자료 없음" /></td>)}
+        </tr>)}
+      </Table>
+    </>}
+    {buyGroups.map(([key, label]) => !!overview[key].length && (key !== 'dual_buys' || item.phase === 'CLOSE') &&
+      <div className="market-entry" key={key}>
+        <h3>{label}</h3>
+        <div className="cluster">{overview[key].map(stock =>
+          <Badge key={stock.symbol}>{stock.name} <Pnl value={stock.net_buy} format={summaryMoney} /></Badge>)}</div>
+      </div>)}
+    {themes}
+  </Panel>
+}
+
+function Breadth({ item }: { item: Briefing }) {
+  const dist = item.distribution
+  if (!dist?.present) return null
+  const max = Math.max(1, ...dist.buckets.map(row => row.count))
+  return <Panel title="등락률 분포" actions={<span className="muted">{dist.session} 기준</span>}>
+    <div className="cluster">
+      <strong>{item.intraday_snapshot?.present ? '관측 종목 평균' : '전 종목 평균'} <Pnl value={dist.equal_weight_avg_pct} format={percent} /></strong>
+      <span className="muted">동일가중 · 비교 가능 {numeric(dist.up + dist.flat + dist.down)}종목</span>
+    </div>
+    <div className="market-buckets">
+      {dist.buckets.map(({ label, count }, index) => <div key={label} className="market-bucket">
+        <span>{label}</span>
+        <span className="market-track" aria-hidden="true"><span
+          className={index < 3 ? 'pnl-up' : index > 3 ? 'pnl-down' : 'pnl-flat'}
+          style={{ width: 100 * count / max + '%' }} /></span>
+        <span className="num">{numeric(count)}</span>
+      </div>)}
+    </div>
+    <div className="cluster">
+      <strong className="pnl-up">상승 {numeric(dist.up)}</strong>
+      <span className="muted">보합 {numeric(dist.flat)}</span>
+      <strong className="pnl-down">하락 {numeric(dist.down)}</strong>
+    </div>
+  </Panel>
+}
+
+function UpperLimits({ item }: { item: Briefing }) {
+  const limits = item.upper_limits
+  if (!limits?.present) return null
+  return <Panel title={limits.session === dayOf(item) ? '오늘의 상한가' : '직전 거래일 상한가'}
+    actions={<Badge>{numeric(limits.count)}종목</Badge>}>
+    <p className="muted">{limits.session} · 전일 대비 +29.5% 이상 기준</p>
+    {limits.leaders.map(stock => <div className="market-entry" key={stock.symbol}>
+      <div className="cluster"><strong>{stock.name}</strong><span className="mono muted">{stock.symbol}</span>
+        <Pnl value={stock.change_pct} format={percent} /></div>
+      <p>{stock.reason}</p>
+    </div>)}
+    {!!limits.others.length && <p className="muted">그 외 · {limits.others.join(', ')}</p>}
+  </Panel>
+}
+
+function News({ item }: { item: Briefing }) {
+  if (!item.news_keywords && !item.disclosures_news) return null
+  return <div className="market-pair">
+    <Panel title="지금 뉴스 키워드 TOP 4">
+      {item.news_keywords?.length ? item.news_keywords.map((row, index) =>
+        <div className="market-entry" key={row.keyword}>
+          <strong><span className="market-number">{index + 1}</span> {row.keyword}</strong>
+          <p>{row.summary}</p>
+        </div>) : <Empty>{item.disclosures_news?.some(row => row.kind === 'NEWS')
+          ? '키워드 자료 없음' : '오늘 새로 나온 뉴스는 안 보여요'}</Empty>}
+    </Panel>
+    <Panel title="오늘 나온 공시·뉴스">
+      {item.disclosures_news?.length ? item.disclosures_news.map((row, index) =>
+        <div className="market-entry" key={index}>
+          <div className="cluster">
+            <Badge>{row.kind === 'DISCLOSURE' ? '공시' : '뉴스'}</Badge>
+            <strong>{row.name}</strong>
+            {row.change_pct != null && <Pnl value={row.change_pct} format={percent} />}
+            {row.published_at && <time className="muted" dateTime={row.published_at}>{kst(row.published_at).slice(-5)}</time>}
+          </div>
+          <p>{row.title}</p>
+          {row.summary && row.summary !== row.title && <p className="muted">{row.summary}</p>}
+        </div>) : <Empty>자료 없음</Empty>}
+    </Panel>
+  </div>
+}
+
+function SnapshotCard({ item }: { item: Briefing }) {
+  const snapshot = item.phase === 'CLOSE' ? item.after_hours : item.phase === 'PRE_MARKET' ? item.pre_market : item.intraday_snapshot
+  if (!snapshot?.present) return null
+  const title = { PRE_MARKET: '지금 프리마켓', INTRADAY: '장중 시세', CLOSE: '시간외에서 오른 종목' }[item.phase]
+  return <Panel title={title} actions={<time className="muted" dateTime={snapshot.as_of}>{kst(snapshot.as_of).slice(-5)} KST 기준</time>}>
+    <div className="cluster">
+      <strong className="pnl-up">오른 종목 {numeric(snapshot.up_count)}</strong>
+      <strong className="pnl-down">내린 종목 {numeric(snapshot.down_count)}</strong>
+      <span className="muted">{numeric(snapshot.universe_count)}종목 중 {numeric(snapshot.count)}종목 관측</span>
+    </div>
+    <p className="muted">{snapshot.base_session} 종가 대비 · 체결 시각 {kst(snapshot.first_quote_at).slice(-5)}~{kst(snapshot.last_quote_at).slice(-5)} KST</p>
+    {snapshot.leaders.map(stock => <div key={stock.symbol} className="market-entry">
+      <div className="cluster">
+        <strong>{stock.name}</strong><span className="mono muted">{stock.symbol}</span>
+        <Pnl value={stock.change_pct} format={percent} />{stock.theme && <Badge>{stock.theme}</Badge>}
+      </div>
+      {stock.reason && <p>{stock.reason}</p>}
+    </div>)}
+    {snapshot.up_count === 0 && <Empty>관측 종목 중 상승한 종목이 없습니다.</Empty>}
+  </Panel>
+}
+
+function Followup({ item }: { item: Briefing }) {
+  if (!item.issue_followup?.length) return null
+  const timed = item.issue_followup.every(row => row.prev_as_of)
+  const target = item.phase === 'CLOSE' ? '종가' : '지금'
+  return <Panel title="아침에 본 이슈, 지금은" actions={<span className="muted">{timed ? '08:30' : '장전 기록'} → {target}</span>}>
+    {item.issue_followup.map(row => <div key={row.symbol} className="market-comparison">
+      <div><strong>{row.name}</strong><p className="muted">{row.theme}</p></div>
+      <div className="cluster">
+        <Pnl value={row.prev_pct} format={percent} emptyText="자료 없음" /> →
+        <Pnl value={row.current_pct} format={percent} emptyText="자료 없음" />
+        {timed && row.prev_pct != null && row.current_pct != null && <Badge>
+          변화 <Pnl value={Math.round((row.current_pct - row.prev_pct) * 100) / 100} format={value => numeric(value, '%p')} />
+        </Badge>}
+      </div>
+    </div>)}
+  </Panel>
+}
+
+function Schedule({ item }: { item: Briefing }) {
+  if (!item.schedule) return null
+  const close = item.phase === 'CLOSE'
+  const rows = item.schedule.filter(row => close ? row.date > dayOf(item) : row.date === dayOf(item))
+  return <Panel title={close ? '내일부터 일정' : '오늘 일정'}>
+    {rows.length ? rows.map((row, index) => <div className="cluster" key={index}>
+      <time className="muted mono" dateTime={row.date}>{row.date} {row.time}</time>
+      {row.kind === 'IPO' && <Badge>IPO</Badge>}
+      {row.kind === 'LISTING' && <Badge>신규상장</Badge>}
+      <strong>{row.label}</strong>
+    </div>) : <Empty>자료 없음</Empty>}
+  </Panel>
+}
+
 function Detail({ item }: { item: Briefing }) {
+  const issues = !!item.issues?.length && <Panel title="지금 뜨는 이슈"><Issues issues={item.issues} /></Panel>
+  const market = item.distribution?.present || item.upper_limits?.present
+    ? <div className="market-pair"><Breadth item={item} /><UpperLimits item={item} /></div> : null
   return <>
     <Panel title="시황 브리핑">
       <BriefingHeader item={item} />
+      {!!item.highlights?.length && <div className="market-glance">
+        <h3>한눈에 보기</h3>
+        <ul>{item.highlights.map((line, index) => <li key={index}>{line}</li>)}</ul>
+      </div>}
     </Panel>
-    {!!item.issues?.length && <Panel title="지금 뜨는 이슈"><Issues issues={item.issues} /></Panel>}
-    {!!item.checkpoints?.length && <Panel title="체크포인트 / 주의점">
+    {item.phase === 'PRE_MARKET' && <>
+      <UsMarket item={item} /><DomesticMarket item={item} /><SnapshotCard item={item} />
+      <News item={item} />{issues}<Schedule item={item} />{market}
+    </>}
+    {item.phase === 'INTRADAY' && <>
+      <DomesticMarket item={item} />
+      <SnapshotCard item={item} /><Followup item={item} />
+      {item.theme_summary?.present && <ThemeMap data={item.theme_summary} live={!!item.intraday_snapshot?.present} />}
+      {market}{issues}<News item={item} /><Schedule item={item} />
+    </>}
+    {item.phase === 'CLOSE' && <>
+      <DomesticMarket item={item} />
+      {market}<SnapshotCard item={item} />{issues}<Followup item={item} /><News item={item} /><Schedule item={item} />
+    </>}
+    {!!item.checkpoints?.length && <Panel title={checks[item.phase]}>
       <ul className="stack">{item.checkpoints.map((point, i) => <li key={i}>{point}</li>)}</ul>
     </Panel>}
     {item.movers && rankings.some(([key]) => item.movers?.[key]?.length) && <Movers movers={item.movers} />}
@@ -52,8 +277,14 @@ export default function Market() {
   const heading = useRef<HTMLHeadingElement>(null)
   const item = historyId != null ? history.find(entry => entry.id === historyId)
     : phase === 'ALL' ? latest : current.find(entry => entry.phase === phase) ?? history.find(entry => entry.phase === phase)
+  const days = new Map<string, typeof history>()
+  for (const entry of history) {
+    const day = dayOf(entry)
+    if (!days.has(day)) days.set(day, [])
+    days.get(day)?.push(entry)
+  }
 
-  return <div className="stack">
+  return <div className="stack market-page">
     <h1 ref={heading} tabIndex={-1}>증시</h1>
     <div className="cluster market-tabs" role="group" aria-label="브리핑 시간대">
       {(['ALL', ...phaseKeys] as const).map(key => <button key={key} aria-pressed={historyId == null && phase === key}
@@ -66,12 +297,17 @@ export default function Market() {
       : unavailableReason(data.reason, '저장된 브리핑이 없습니다.')}</Empty>}
     {item && <Detail key={item.id ?? item.phase + item.as_of} item={item} />}
     {!!history.length && <Panel title="최근 브리핑 이력">
-      {history.map(entry => <button className="market-history" key={entry.id} aria-pressed={entry.id === item?.id}
-        onClick={() => { setHistoryId(entry.id); heading.current?.focus() }}>
-        <time className="mono muted" dateTime={entry.as_of}>{kst(entry.as_of)} KST</time>
-        <strong>{phases[entry.phase]}</strong>
-        <span>{headline(entry)}</span>
-      </button>)}
+      {Array.from(days, ([day, entries]) => <div className="market-day" role="group" aria-label={day} key={day}>
+        <h3>{day}</h3>
+        {entries.sort((a, b) => phaseKeys.indexOf(b.phase) - phaseKeys.indexOf(a.phase)).map(entry =>
+          <button className="market-history" key={entry.id}
+            aria-pressed={entry.id === item?.id || (!item?.id && item?.phase === entry.phase && entry.as_of === item.as_of)}
+            onClick={() => { setHistoryId(entry.id); heading.current?.focus() }}>
+            <strong>{phases[entry.phase]}</strong>
+            <time className="mono muted" dateTime={entry.as_of}>{kst(entry.as_of).slice(-5)} KST</time>
+            <span>{headline(entry)}</span>
+          </button>)}
+      </div>)}
     </Panel>}
   </div>
 }

@@ -2,18 +2,56 @@ import { useResource } from '../api/client'
 import { unavailableReason, type Presence } from '../api/phaseB'
 import { kst, percent } from '../utils/formatters'
 import { AppLink } from './AppLink'
+import type { ThemeSummary } from './ThemeMap'
 import { Badge, Empty, Panel, Pnl, ResourceState } from './ui'
 
 export const phases = { PRE_MARKET: '장전', INTRADAY: '장중', CLOSE: '장마감' }
 export type Phase = keyof typeof phases
 export const phaseKeys = Object.keys(phases) as Phase[]
-type Stock = { name: string; symbol: string; change_pct?: number | null; turnover?: number | null }
+export type Stock = {
+  name: string; symbol: string; change_pct?: number | null; turnover?: number | null
+  description?: string; reason?: string; theme?: string; relationship?: string
+}
 type Issue = { title: string; detail?: string; stocks?: Stock[] }
+type Distribution = {
+  session: string; buckets: { label: string; count: number }[]
+  up: number; flat: number; down: number; equal_weight_avg_pct: number | null
+}
+export type Section<T> = { present: false } | ({ present: true } & T)
+export const markets = { kospi: '코스피', kosdaq: '코스닥' }
+export type MarketKey = keyof typeof markets
+type MarketIndex = { value: number; change_pct: number; equal_avg_pct?: number | null; as_of?: string }
+type Buy = Stock & { net_buy: number }
+type Flow = { foreign?: number; institution?: number; retail?: number }
+type MarketOverview = Partial<Record<MarketKey, MarketIndex>> & {
+  as_of: string; session: string; investor_flow: Partial<Record<MarketKey, Flow>>
+  foreign_top_buys: Buy[]; institution_top_buys: Buy[]; dual_buys: Buy[]
+}
+type Snapshot = Section<{
+  as_of: string; first_quote_at: string; last_quote_at: string; base_session: string | null
+  up_count: number; down_count: number; count: number; universe_count: number; summary: string; leaders: Stock[]
+}>
 type RecordBody = {
   as_of: string
   observed_at?: string
   summary: string
   headline?: string
+  highlights?: string[]
+  us_market?: Section<{
+    as_of: string; summary: string; indices: (MarketIndex & { code: string; name: string })[]
+    featured: Stock[]
+  }>
+  market_overview?: Section<MarketOverview>
+  theme_summary?: Section<ThemeSummary>
+  pre_market?: Snapshot
+  intraday_snapshot?: Snapshot
+  after_hours?: Snapshot
+  distribution?: Section<Distribution>
+  upper_limits?: Section<{ session: string; count: number; leaders: Stock[]; others: string[] }>
+  news_keywords?: { keyword: string; summary: string; symbol?: string }[]
+  disclosures_news?: (Stock & { kind: 'DISCLOSURE' | 'NEWS'; title: string; summary?: string; published_at?: string })[]
+  issue_followup?: (Stock & { prev_pct?: number | null; current_pct?: number | null; prev_as_of?: string })[]
+  schedule?: { date: string; time?: string; kind: string; label: string }[]
   generator?: 'HERMES_AI' | 'FALLBACK_EVIDENCE'
   issues?: Issue[]
   checkpoints?: string[]
@@ -60,10 +98,12 @@ export function Issues({ issues, compact = false }: { issues: Issue[]; compact?:
       <div className={compact ? 'cluster' : 'stack'}>
         <strong>{issue.title}</strong>
         {!compact && issue.detail && <p>{issue.detail}</p>}
-        {!!issue.stocks?.length && <div className="cluster" aria-label="관련주">
-          {issue.stocks.map(stock => <Badge key={stock.symbol}>
-            {stock.name || stock.symbol} {stock.change_pct != null && <Pnl value={stock.change_pct} format={percent} />}
-          </Badge>)}
+        {!!issue.stocks?.length && <div className={compact ? 'cluster' : 'market-related'} aria-label="관련주">
+          {issue.stocks.map(stock => <div className="cluster" key={stock.symbol}>
+            <Badge>{stock.name || stock.symbol} {stock.change_pct != null && <Pnl value={stock.change_pct} format={percent} />}</Badge>
+            {!compact && stock.relationship && <span className="market-number">{stock.relationship}</span>}
+            {!compact && stock.description && <span className="muted">{stock.description}</span>}
+          </div>)}
         </div>}
       </div>
     </li>)}

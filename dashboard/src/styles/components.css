@@ -589,11 +589,95 @@ table .mono, table .amount, table .report-name, table time { white-space: nowrap
 .market-history {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
+  min-width: 0;
   gap: var(--space-3);
   text-align: left;
   padding: var(--space-2) var(--space-3);
 }
-.market-history span { overflow: hidden; text-overflow: ellipsis; }
+.market-page .badge { white-space: normal; overflow-wrap: anywhere; }
+.market-history span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.market-day, .market-entry, .market-related, .market-buckets, .market-glance ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+.market-glance {
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  overflow-wrap: anywhere;
+}
+.market-glance ul { margin: var(--space-2) 0 0; padding-inline-start: 1.25em; }
+.market-glance li::marker { color: var(--accent-text); }
+.market-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  gap: var(--section-gap);
+  align-items: start;
+}
+.market-entry, .market-comparison { overflow-wrap: anywhere; }
+.market-indices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: var(--space-3); }
+.market-indices .market-entry { background: var(--bg-subtle); border-radius: var(--radius-control); padding: var(--space-3); }
+.market-indices strong { font-size: 1.125rem; font-variant-numeric: tabular-nums; }
+.panel-content > .market-entry + .market-entry, .market-day + .market-day, .market-comparison + .market-comparison {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-3);
+}
+.market-comparison { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
+.market-bucket {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 5.5rem 1fr 3.5rem;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+.market-bucket .num { text-align: right; }
+.market-track, .market-track span { height: 10px; border-radius: var(--radius-pill); }
+.market-track { background: var(--bg-subtle); }
+.market-track span { display: block; background: currentColor; }
+.market-map {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  margin: 0;
+  min-width: 0;
+}
+.market-map-plot { position: relative; isolation: isolate; }
+.market-tile {
+  --tile-color: var(--pnl-flat);
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: var(--space-1);
+  border: 2px solid var(--bg-surface);
+  border-radius: var(--radius-control);
+  background-color: color-mix(in srgb, var(--tile-color) 11%, var(--bg-surface));
+  overflow: hidden;
+  font-size: .875rem;
+  min-height: 0;
+  line-height: 1.4;
+  container-type: inline-size;
+}
+.market-tile.tile-up { --tile-color: var(--pnl-up); }
+.market-tile.tile-down { --tile-color: var(--pnl-down); }
+.market-tile > * { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; }
+.market-tile-name { font-weight: 650; }
+.market-tile strong { font-size: clamp(.8125rem, 13cqi, 1.375rem); color: var(--tile-color); line-height: 1.2; }
+.market-tile-leader { font-size: .8125rem; }
+.market-tile[aria-pressed="true"], .market-tile:enabled:hover {
+  border-color: var(--bg-surface);
+  box-shadow: inset 0 0 0 2px var(--tile-color);
+  background-color: color-mix(in srgb, var(--tile-color) 18%, var(--bg-surface));
+}
+.market-tile:focus-visible { outline: 3px solid var(--text-primary); outline-offset: -3px; z-index: 1; }
+.market-map-detail { border-top: 1px solid var(--border-subtle); padding-top: var(--space-3); overflow-wrap: anywhere; }
+@media (forced-colors: active) {
+  .market-tile { border-color: ButtonText; }
+  .market-tile[aria-pressed="true"], .market-tile:focus-visible { outline: 3px solid Highlight; outline-offset: -3px; }
+}
 @media (max-width: 600px) {
   .market-history { flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
   .market-history span { width: 100%; }

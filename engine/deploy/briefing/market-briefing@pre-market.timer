@@ -2,7 +2,8 @@
 Description=Save pre-market Korean market briefing on weekdays
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 08:35:00 Asia/Seoul
+AccuracySec=1s
 Persistent=true
 Unit=market-briefing@pre-market.service
 

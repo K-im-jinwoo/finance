@@ -15,7 +15,7 @@ DAILY_LIMIT = 2_000
 MONTHLY_LIMIT = 50_000
 MAX_UNIFIED_NEWS_CALLS = 25
 COOLDOWN = timedelta(hours=1)
-COOLDOWN_SCOPES = frozenset(("DEFAULT", "SWING"))
+COOLDOWN_SCOPES = frozenset(("DEFAULT", "SWING", "BRIEFING"))
 KST = timezone(timedelta(hours=9))
 POLICY_URLS = ("https://guide.ncloud-docs.com/docs/apihub-overview",
                "https://guide.ncloud-docs.com/docs/apihub-spec")

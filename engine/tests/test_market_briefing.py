@@ -1,6 +1,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from email.message import Message
 from io import BytesIO
 import json
 from pathlib import Path
@@ -8,13 +9,17 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.response import addinfourl
 import subprocess
 
 from stock_assistant.backtest import SWING_POLICY
 from stock_assistant.market_briefing import (
-    build_market_briefing, normalize_phase, publish_market_briefing,
+    _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
 )
 from stock_assistant.models import OHLCV
+from stock_assistant.news_cost import NewsApiBudget, NewsCostBlocked
+from stock_assistant.providers.http import NetworkError
+from stock_assistant.providers.news import NewsArticle, NewsPage
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
 
@@ -153,6 +158,175 @@ class MarketBriefingTests(unittest.TestCase):
     def test_naive_as_of_rejected(self):
         with self.assertRaises(ValueError):
             build_market_briefing("close", as_of=AS_OF.replace(tzinfo=None), **self.paths)
+
+    def test_distribution_thresholds_upper_limits_and_news(self):
+        stamp = AS_OF - timedelta(minutes=1)
+        changes = (30, 30, 30, 29.5, 29.499, 10, 5, 1, 0, -1, -5, -10)
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for n, pct in enumerate(changes):
+                symbol = f"{n:06}"
+                db.execute("INSERT INTO securities VALUES (?, ?)", (symbol, json.dumps({"name": f"종목{n}"})))
+                for day, close in (("2025-01-02", 100000), ("2025-01-03", round(100000 + pct * 1000))):
+                    db.execute("INSERT INTO ohlcv VALUES (?, ?, ?, ?)",
+                               (symbol, day, stamp.isoformat(), json.dumps({"close": close, "volume": 10})))
+        self.data.put("dart_profile", "000000", {"main_business": "반도체 장비 제조"}, observed_at=stamp)
+        self.data.put("dart_profile", "000000", {"main_business": "미래 정보"}, observed_at=AS_OF + timedelta(seconds=1))
+        self.data.put("dart_filing", "000000", {"title": "수주 계약", "published_at": stamp.isoformat()}, observed_at=stamp)
+        for i, keyword in enumerate(("로봇", "자동차", "반도체", "금융", "제약", "전력", "방산")):
+            self.data.put("recent_archive_article", f"{i:06}", {
+                "title": keyword + " 소식", "published_at": (stamp - timedelta(minutes=i+1)).isoformat(),
+            }, observed_at=stamp)
+        result = build_market_briefing("close", as_of=AS_OF, **self.paths)
+        dist = result["distribution"]
+        self.assertEqual([row["count"] for row in dist["buckets"]], [6, 1, 1, 1, 1, 1, 1])
+        self.assertEqual((dist["up"], dist["flat"], dist["down"]), (8, 1, 3))
+        self.assertEqual(dist["equal_weight_avg_pct"], round(sum(changes) / len(changes), 2))
+        limits = result["upper_limits"]
+        self.assertEqual(limits["count"], 4)
+        self.assertEqual(limits["others"], ["종목3"])
+        self.assertEqual(limits["leaders"][0]["reason"], "수주 계약")
+        self.assertEqual(result["issues"][0]["stocks"][0]["description"], "반도체 장비 제조")
+        self.assertEqual(len(result["news_keywords"]), 4)
+        self.assertEqual(len(result["disclosures_news"]), 5)
+        self.assertEqual(result["disclosures_news"][0]["kind"], "DISCLOSURE")
+        self.assertEqual(result["disclosures_news"][1]["kind"], "NEWS")
+        self.assertEqual(len(result["highlights"]), 3)
+
+    def test_today_news_does_not_show_yesterday_returns_or_future_profiles(self):
+        self.save_bar(4, 100, AS_OF - timedelta(days=3))
+        self.save_bar(1, 110, AS_OF - timedelta(hours=15))
+        self.data.put("dart_profile", "000012", {"business": "선박 엔진 제조"}, observed_at=AS_OF)
+        self.data.put("dart_profile", "000012", {"business": "미래 사업",
+                      "published_at": (AS_OF + timedelta(seconds=1)).isoformat()}, observed_at=AS_OF)
+        self.data.put("dart_filing", "005930", {"title": "정정 공시",
+                      "published_at": (AS_OF - timedelta(hours=1)).isoformat()}, observed_at=AS_OF)
+        for n in range(6):
+            self.data.put("recent_archive_article", "005930" if n else "000012", {
+                "title": f"업종 소식 {n}", "published_at": (AS_OF - timedelta(minutes=n)).isoformat(),
+            }, observed_at=AS_OF)
+        self.data.put("recent_archive_article", "005930", {"synthetic": True, "title": "모의 뉴스",
+                      "published_at": AS_OF.isoformat()}, observed_at=AS_OF)
+        result = build_market_briefing("pre-market", as_of=AS_OF, **self.paths)
+        self.assertEqual(result["disclosures_news"][-1]["kind"], "DISCLOSURE")
+        self.assertTrue(all(r["change_pct"] is None for r in result["disclosures_news"]))
+        self.assertEqual(result["issues"][1]["stocks"][0]["description"], "선박 엔진 제조")
+        self.assertNotIn("모의 뉴스", result["summary"])
+        self.assertEqual(result["distribution"]["equal_weight_avg_pct"], 10)
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_today_story_issue_stocks_preserve_only_current_prices(self, hermes):
+        self.save_bar(4, 100, AS_OF - timedelta(days=3))
+        self.save_bar(1, 104, AS_OF - timedelta(hours=15))
+        for kind, title in (("recent_archive_article", "실적 보도"), ("dart_filing", "실적 공시")):
+            self.data.put(kind, "005930", {"title": title, "published_at": AS_OF.isoformat()}, observed_at=AS_OF)
+        hermes.return_value = {"headline": "실적", "summary": "발표", "checkpoints": ["확인"],
+                               "issues": [{"title": "실적 보도", "detail": "발표", "stocks": [{"symbol": "005930"}]}]}
+        for phase in ("pre-market", "intraday", "close"):
+            result = build_market_briefing(phase, as_of=AS_OF, **self.paths)
+            self.assertEqual(result["issues"][0]["stocks"][0]["change_pct"], 4)
+            self.assertEqual([r["stocks"][0]["change_pct"] for r in result["issues"][1:]], [None, None])
+            ai = build_market_briefing(phase, as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
+            self.assertEqual(ai["generator"], "HERMES_AI")
+            self.assertIsNone(ai["issues"][0]["stocks"][0]["change_pct"])
+        close = AS_OF.replace(hour=18)
+        self.save_bar(0, 130, close)
+        result = build_market_briefing("close", as_of=close, **self.paths)
+        self.assertEqual([r["stocks"][0]["change_pct"] for r in result["issues"][1:]], [25, 25])
+
+    def test_morning_and_calendar_are_kst_point_in_time(self):
+        stamp = AS_OF - timedelta(minutes=1)
+        self.data.put("market_calendar", "KR", {"calendar": {
+            "today": {"date": "2025-01-03", "integrated": {"regularMarket": {"startTime": "2025-01-03T00:00:00Z"}}},
+            "tomorrow": {"date": "2025-01-04", "integrated": None},
+            "nextBusinessDay": {"date": "2025-01-06", "integrated": {"regularMarket": {}}}
+        }}, observed_at=stamp)
+        self.save_bar(4, 100, stamp)
+        self.save_bar(1, 110, stamp)
+        morning = publish_market_briefing("pre-market", as_of=AS_OF, **self.paths)
+        self.assertEqual([e["kind"] for e in morning["schedule"]], ["OPEN", "HOLIDAY"])
+        self.assertEqual(morning["schedule"][0]["time"], "09:00")
+        self.assertIn("오늘 새로 나온 뉴스는 안 보여요", morning["highlights"])
+        later = AS_OF + timedelta(hours=4)
+        intraday = build_market_briefing("intraday", as_of=later, **self.paths)
+        self.assertEqual(intraday["issue_followup"][0]["prev_pct"], 10)
+        self.assertIsNone(intraday["issue_followup"][0]["current_pct"])
+        self.save_bar(0, 121, later)
+        self.assertEqual(build_market_briefing("close", as_of=later, **self.paths)["issue_followup"][0]["current_pct"], 10)
+        self.assertEqual(build_market_briefing("close", as_of=later+timedelta(days=1), **self.paths)["issue_followup"], [])
+
+    def test_naver_transport_refuses_redirects_before_forwarding_credentials(self):
+        seen = []
+        headers = {"X-Naver-Client-Id": "fixture-id", "X-Naver-Client-Secret": "fixture-secret"}
+
+        def redirect(handler, request):
+            seen.append(request.host)
+            self.assertEqual(request.host, "news.example.invalid")
+            self.assertTrue(all(request.get_header(k.capitalize()) == v for k, v in headers.items()))
+            location = Message()
+            location["Location"] = "https://untrusted.example.invalid/redirect"
+            response = addinfourl(BytesIO(b""), location, request.full_url, status)
+            response.msg = "Redirect"
+            return response
+
+        with patch("socket.socket.connect", side_effect=AssertionError("unexpected network")), \
+                patch("urllib.request.HTTPSHandler.https_open", new=redirect), \
+                patch("urllib.request.getproxies", return_value={}), \
+                patch("stock_assistant.market_briefing.NewsApiBudget") as budget, \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            budget.return_value.path = self.stock
+            provider.return_value.archive_page.return_value = NewsPage((), 0, 1, 0, AS_OF)
+            _live_news([], (self.research,))
+            fetch = provider.call_args.kwargs["fetch_json"]
+            for status in (300, 301, 302, 303, 304, 305, 307, 308, 399):
+                seen.clear()
+                with self.subTest(status=status), self.assertRaises((ValueError, NetworkError)):
+                    fetch("https://news.example.invalid/search", headers=headers)
+                self.assertEqual(seen, ["news.example.invalid"])
+
+    def test_news_budget_separate_cooldown_shared_cost_and_page_cap(self):
+        usage = self.stock.parent / "usage.db"
+        NewsApiBudget.initialize(usage, at=AS_OF-timedelta(hours=2), used_today=1990, used_month=49990)
+        budget = NewsApiBudget(usage, free_check=lambda: None)
+        for scope in ("DEFAULT", "SWING", "BRIEFING"):
+            budget.reserve(1, at=AS_OF, scope=scope)
+        with self.assertRaisesRegex(NewsCostBlocked, "COOLDOWN"):
+            budget.reserve(1, scope="BRIEFING", at=AS_OF)
+        with self.assertRaisesRegex(NewsCostBlocked, "COST_LIMIT"):
+            budget.reserve(8, scope="BRIEFING", at=AS_OF + timedelta(hours=1))
+        leaders = [{"name": f"테스트기업{i}", "symbol": f"{i:06}"} for i in range(10)]
+        article = NewsArticle("테스트기업0, 신제품 공개", "https://example.invalid", AS_OF, AS_OF)
+        with patch("stock_assistant.market_briefing.NewsApiBudget", return_value=budget), \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            client = provider.return_value
+            client.archive_page.return_value = NewsPage((article,), 1, 1, 1, AS_OF)
+            result = _live_news(leaders, (self.stock, self.research))
+            self.assertEqual(provider.call_args.kwargs["budget_scope"], "BRIEFING")
+            client.archive_batch.assert_called_once_with(8)
+            self.assertEqual(client.archive_page.call_count, 8)
+            self.assertEqual(result[0]["symbol"], "000000")
+            client.archive_batch.side_effect = NewsCostBlocked("NEWS_REFRESH_COOLDOWN")
+            self.assertEqual(_live_news(leaders, (self.stock, self.research)), [])
+            self.assertEqual(client.archive_page.call_count, 8)
+        with patch("stock_assistant.market_briefing._live_news") as fetch:
+            build_market_briefing("close", as_of=AS_OF, fetch_live_news=True, **self.paths)
+            fetch.assert_not_called()
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_five_issues_and_guarded_highlights(self, hermes):
+        self.save_bar(4, 100, AS_OF - timedelta(days=3))
+        self.save_bar(1, 104, AS_OF - timedelta(hours=1))
+        for text, expected in (("005930 +4%", "HERMES_AI"), ("999999", "FALLBACK_EVIDENCE"),
+                               ("005930 +40%", "FALLBACK_EVIDENCE"), ("\ud800", "FALLBACK_EVIDENCE")):
+            hermes.return_value = {"headline": "반등", "summary": "거래일 정리", "checkpoints": ["거래량 확인"],
+                                   "highlights": [text, "일봉", "오늘 새로 나온 뉴스는 안 보여요"],
+                                   "issues": [{"title": str(i), "detail": "일봉"} for i in range(5)]}
+            result = build_market_briefing("close", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
+            self.assertEqual(result["generator"], expected)
+            self.assertEqual(len(result["highlights"]), 3)
+            if expected == "HERMES_AI":
+                self.assertEqual(len(result["issues"]), 5)
 
     def test_empty_and_single_day_have_no_invented_market_changes(self):
         for days in (0, 1):
@@ -371,12 +545,53 @@ class MarketBriefingTests(unittest.TestCase):
                                ("삼성전자 +4%, 하이닉스 +35%", False), ("005930은 +80%", False), ("삼성전자가 −4.0%", False),
                                ("삼성전자(005930)는 + 80.0 %", False), ("-80% 하락한 삼성전자", False),
                                ("005930은 +4.00%", True), ("삼성전자는 4% 상승", True),
-                               ("삼성전자 영업이익 +35.0%", True), ("거래량 19999991주", True)):
+                               ("삼성전자 영업이익 +35.0%", True), ("거래량 19999991주", True),
+                               ("삼성전자 실적 발표 후 주가 35% 상승", False),
+                               ("삼성전자 실적 발표 후 주가 4% 상승", True),
+                               ("삼성전자 실적 발표 후 35% 급등", False),
+                               ("삼성전자 매출 발표로 35% 강세", False)):
             with self.subTest(text=text):
                 hermes.return_value = {"headline": "시황", "summary": text, "checkpoints": ["확인"],
                                        "issues": [{"title": "시장", "detail": "일봉"}]}
                 result = build_market_briefing("close", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
                 self.assertEqual(result["generator"], "HERMES_AI" if accepted else "FALLBACK_EVIDENCE")
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_unsigned_declines_and_price_context_cannot_borrow_earnings_rates(self, hermes):
+        self.save_bar(4, 100, AS_OF - timedelta(days=3))
+        self.save_bar(1, 104, AS_OF - timedelta(hours=15))
+        self.data.put("recent_archive_article", "005930", {
+            "title": "실적 발표", "description": "영업이익 +35% 증가", "published_at": AS_OF.isoformat(),
+        }, observed_at=AS_OF)
+        cases = [("4% 급락", False), ("실적 발표 후 전일 대비 +35%로 마감", False),
+                 ("실적 발표 후 전일 대비 +4%로 마감", True), ("영업이익 +35% 증가", True)]
+        cases.extend((word + " 4%", False) for word in ("하락", "급락", "약세", "내리", "하한가"))
+        cases.extend(("실적 발표 후 " + word + " +35%", False)
+                     for word in ("전일", "마감", "종가", "장중", "프리마켓", "시간외"))
+        for text, accepted in cases:
+            with self.subTest(text=text):
+                hermes.return_value = {"headline": "시황", "summary": "005930 " + text, "checkpoints": ["확인"],
+                                       "issues": [{"title": "시장", "detail": "일봉"}]}
+                result = build_market_briefing("close", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
+                self.assertEqual(result["generator"], "HERMES_AI" if accepted else "FALLBACK_EVIDENCE")
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_index_theme_and_average_require_matching_rate_evidence(self, hermes):
+        self.save_bar(4, 100, AS_OF - timedelta(days=3))
+        self.save_bar(1, 104, AS_OF - timedelta(hours=15))
+        self.data.put("dart_profile", "005930", {"industry": "원전"}, observed_at=AS_OF)
+        self.data.put("briefing_kr_flow", "KR", {
+            "present": True, "session": "2025-01-02", "as_of": AS_OF.isoformat(),
+            "kospi": {"value": 2500, "change_pct": -1.23}}, observed_at=AS_OF)
+        for line, valid in (("코스피 -1.23%", True), ("코스피 -1.2%", True), ("코스피 -1.30%", False),
+                            ("코스피 1.23% 상승", False), ("KOSPI 1.23% 하락", True), ("코스닥 1%", False),
+                            ("전 종목 평균 +4%", True), ("원전 +4%", True), ("원전 +5%", False),
+                            ("근거 없는 +70%", False), ("005930 4% 하락", False), ("005930 +4.15%", False)):
+            with self.subTest(line=line):
+                hermes.return_value = {"headline": "시황", "summary": line, "checkpoints": ["확인"],
+                                       "issues": [{"title": "시장", "detail": "일봉"}]}
+                result = build_market_briefing("pre-market", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
+                self.assertEqual(result["generator"], "HERMES_AI" if valid else "FALLBACK_EVIDENCE")
 
     @patch("stock_assistant.market_briefing._hermes")
     def test_skip_synthetic_reports_and_find_previous_observation(self, hermes):

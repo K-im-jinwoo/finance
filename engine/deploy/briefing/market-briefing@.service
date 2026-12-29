@@ -1,5 +1,5 @@
 [Unit]
-Description=Save Korean market briefing from local observations (%i)
+Description=Save Korean market briefing with optional observations (%i)
 
 [Service]
 Type=oneshot
@@ -9,7 +9,12 @@ WorkingDirectory=/srv/finance-dashboard/current
 Environment=STOCK_DATABASE_PATH=/srv/stock-assistant/state/stock-assistant.sqlite3
 Environment=STOCK_UNIFIED_RESEARCH_DATABASE=/srv/stock-assistant/state/unified-research-inputs.sqlite3
 Environment=DAYTRADE_STATE_ROOT=/srv/daytrade/state
-ExecStart=/usr/bin/python3 -B /srv/finance-dashboard/current/scripts/run_market_briefing.py --phase %i --ai-mode auto
+Environment=DAYTRADE_TOKEN_CACHE=/srv/stock-dashboard/shared-auth-cache
+Environment=DAYTRADE_CLIENT_ID_FILE=/srv/stock-assistant/toss-client-id
+Environment=STOCK_NEWS_USAGE_FILE=/srv/stock-assistant/state/news-api-usage.sqlite3
+Environment=NAVER_NEWS_CLIENT_ID_FILE=/srv/stock-assistant/naver-news-client-id
+Environment=NAVER_NEWS_CLIENT_SECRET_FILE=/srv/stock-assistant/naver-news-client-secret
+ExecStart=/usr/bin/python3 -B /srv/finance-dashboard/current/scripts/run_market_briefing.py --phase %i --ai-mode auto --live-feeds auto --news-mode auto
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

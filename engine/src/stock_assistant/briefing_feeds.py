@@ -1,0 +1,510 @@
+"""Optional batch-only market feeds. Sanitizers are pure and also guard saved inputs."""
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from http.client import HTTPException
+import json
+import re
+from time import monotonic, sleep
+from urllib.parse import quote
+
+from .daytrade.contracts import KST, instant
+from .identifiers import is_korean_security_symbol
+from .providers.http import AuthenticationError, NetworkError, ProviderError, RateLimitError, get_json, post_form_json
+from .providers.krx import KRX_SECURITY_ENDPOINTS
+from .providers.toss import TOSS_BASE_URL, TOSS_SOURCE, normalize_toss_candles, normalize_toss_prices
+from .repository import _intraday_candle_from_dict, _market_quote_from_dict
+
+US_INDICES = {"^DJI": "다우", "^GSPC": "S&P500", "^IXIC": "나스닥", "^SOX": "필라델피아 반도체"}
+US_FEATURED = {"NVDA": "엔비디아", "AVGO": "브로드컴", "AMD": "AMD", "INTC": "인텔", "MU": "마이크론"}
+KR_MARKETS = {"KOSPI": "STK", "KOSDAQ": "KSQ"}
+INVESTORS = {"외국인": "foreign", "기관합계": "institution", "개인": "retail"}
+KRX_STAT = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+TIMEOUT = 5
+SNAPSHOTS = {"PRE_MARKET": ("pre_market", 8, 30), "INTRADAY": ("intraday_snapshot", 12, 0),
+             "CLOSE": ("after_hours", 18, 0)}
+
+
+def _number(raw, *, integer=False):
+    if type(raw) not in (str, int, float, Decimal):
+        return None
+    text = str(raw).strip().replace("−", "-")
+    if len(text) > 40 or not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", text):
+        return None
+    number = Decimal(text.replace(",", ""))
+    if abs(number) > 10**18 or (integer and number != int(number)):
+        return None
+    return int(number) if integer else float(number)
+
+
+def _pct(value):
+    number = _number(value.removesuffix("%") if isinstance(value, str) else value)
+    return round(number, 2) if number is not None and -100 <= number <= 10000 else None
+
+
+def _stamp(value, cutoff, days=5):
+    try:
+        stamp = instant(value)
+        if cutoff - timedelta(days=days) <= stamp <= cutoff:
+            return stamp
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def _dict(row):
+    return row if isinstance(row, dict) else {}
+
+
+def _rows(rows):
+    return (row for row in rows if isinstance(row, dict)) if isinstance(rows, list) else ()
+
+
+def _name(value):
+    if isinstance(value, str) and not re.search(r"[\x00-\x1f\ud800-\udfff]", value):
+        return value.strip()[:64]
+    return ""
+
+
+def _request(fetch, url, query):
+    try:
+        if url == KRX_STAT:
+            response = (fetch or post_form_json)(url, form=query, timeout_seconds=TIMEOUT)
+        else:
+            response = (fetch or get_json)(url, query=query, timeout_seconds=TIMEOUT)
+        if getattr(response, "status", None) == 200:
+            return _dict(getattr(response, "payload", None))
+    except (HTTPException, OSError, ProviderError, ValueError, OverflowError, RecursionError):
+        pass
+    return {}
+
+
+def parse_us_chart(payload, code, cutoff):
+    """One-day chart only. chartPreviousClose on multi-day charts is a different baseline."""
+    chart = _dict(_dict(payload).get("chart"))
+    results = chart.get("result")
+    if chart.get("error") or not isinstance(results, list) or len(results) != 1:
+        return None
+    meta = _dict(_dict(results[0]).get("meta"))
+    if meta.get("symbol") != code:
+        return None
+    epoch = _number(meta.get("regularMarketTime"), integer=True)
+    if epoch is None or not 0 < epoch < 10**10:
+        return None
+    stamp = _stamp(datetime.fromtimestamp(epoch, timezone.utc), cutoff)
+    value = _number(meta.get("regularMarketPrice"))
+    previous = _number(meta.get("previousClose", meta.get("chartPreviousClose")))
+    if not stamp or not value or value <= 0 or not previous or previous <= 0:
+        return None
+    rate = _pct((value / previous - 1) * 100)
+    if rate is None:
+        return None
+    return {"code": code, "value": value, "change_pct": rate, "as_of": stamp.isoformat()}
+
+
+def clean_us_market(data, cutoff):
+    stamp = _stamp(_dict(data).get("as_of"), cutoff)
+    if not stamp or data.get("present") is not True:
+        return {"present": False}
+    indices, featured = {}, {}
+    for row in _rows(data.get("indices")):
+        code = _name(row.get("code"))
+        value, pct = _number(row.get("value")), _pct(row.get("change_pct"))
+        traded_at = _stamp(row.get("as_of"), stamp)
+        if "as_of" in row and not traded_at:
+            continue
+        if "regularMarketTime" in row:
+            epoch = _number(row["regularMarketTime"], integer=True)
+            if epoch is None or not 0 < epoch < 10**10:
+                continue
+            traded_at = _stamp(datetime.fromtimestamp(epoch, timezone.utc), stamp)
+            if not traded_at:
+                continue
+        if code in US_INDICES and value and value > 0 and pct is not None:
+            indices[code] = {"code": code, "name": US_INDICES[code], "value": value, "change_pct": pct}
+            if traded_at:
+                indices[code]["as_of"] = traded_at.isoformat()
+    for row in _rows(data.get("featured")):
+        symbol, pct = _name(row.get("symbol")), _pct(row.get("change_pct"))
+        traded_at = _stamp(row.get("as_of"), cutoff)
+        if "as_of" in row and not traded_at:
+            continue
+        if symbol in US_FEATURED and pct is not None:
+            featured[symbol] = {"symbol": symbol, "name": US_FEATURED[symbol], "change_pct": pct}
+            if traded_at:
+                featured[symbol]["as_of"] = traded_at.isoformat()
+    if not indices:
+        return {"present": False}
+    summary = " · ".join(f"{row['name']} {row['change_pct']:+.2f}%" for row in indices.values())
+    return {"present": True, "as_of": stamp.isoformat(), "summary": summary,
+            "indices": list(indices.values()), "featured": list(featured.values())}
+
+
+def collect_us_market(cutoff, *, fetch=None):
+    rows = []
+    for code in (*US_INDICES, *US_FEATURED):
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/" + quote(code, safe="")
+        payload = _request(fetch, url, {"interval": "1d", "range": "1d"})
+        row = parse_us_chart(payload, code, cutoff)
+        if row:
+            rows.append(row)
+    latest = max((instant(row["as_of"]) for row in rows if row["code"] in US_INDICES), default=None)
+    if not latest:
+        return {"present": False}
+    # A suspended ticker or an independently stale endpoint must not pollute a different session.
+    rows = [row for row in rows if instant(row["as_of"]).date() == latest.date()]
+    return clean_us_market({
+        "present": True, "as_of": latest.isoformat(),
+        "indices": [row for row in rows if row["code"] in US_INDICES],
+        "featured": [{"symbol": row["code"], "change_pct": row["change_pct"], "as_of": row["as_of"]}
+                     for row in rows if row["code"] in US_FEATURED],
+    }, cutoff)
+
+
+def _kr_traded_at(row, cutoff):
+    try:
+        traded_at = datetime.fromisoformat(row.get("localTradedAt"))
+        if traded_at.tzinfo is None:
+            traded_at = traded_at.replace(tzinfo=KST)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _stamp(traded_at, cutoff, 7)
+
+
+def _closed_index(row):
+    return any(row.get(key) in ("CLOSE", "CLOSED") for key in ("marketStatus", "market_status", "session"))
+
+
+def parse_kr_index(payload, market, cutoff):
+    row = _dict(payload)
+    if market not in KRX_SECURITY_ENDPOINTS or row.get("itemCode", row.get("symbolCode", market)) != market:
+        return None
+    stamp = _kr_traded_at(row, cutoff)
+    value, rate = _number(row.get("closePrice")), _pct(row.get("fluctuationsRatio"))
+    if stamp and value and value > 0 and rate is not None:
+        index = {"as_of": stamp.isoformat(), "value": value, "change_pct": rate}
+        if _closed_index(row):
+            index["market_status"] = "CLOSE"
+        return index
+    return None
+
+
+def _krx_rows(payload, session):
+    rows = _dict(payload).get("output", _dict(payload).get("OutBlock_1"))
+    for row in _rows(rows):
+        stamp = row.get("TRD_DD", row.get("BAS_DD", session))
+        if isinstance(stamp, str) and stamp.replace("/", "").replace("-", "") == session.replace("-", ""):
+            yield row
+
+
+def parse_investors(payload, session):
+    totals = {}
+    for row in _krx_rows(payload, session):
+        # KRX 12009 daily, summary view, net trading value, won (TRDVAL2 is other corporations).
+        if row.get("TRD_DD") and "TRDVAL1" in row and "TRDVAL5" not in row:
+            for field, key in (("TRDVAL1", "institution"), ("TRDVAL3", "retail"), ("TRDVAL4", "foreign")):
+                net = _number(row.get(field), integer=True)
+                if net is not None:
+                    totals[key] = net
+            continue
+        key = INVESTORS.get(_name(row.get("INVST_TP_NM")))
+        net = _number(row.get("NETBID_TRDVAL", row.get("TRDVAL_NETBUY")), integer=True)
+        if key and net is not None:
+            totals[key] = net
+    return totals
+
+
+def parse_buys(payload, session):
+    buys = {}
+    for row in _krx_rows(payload, session):
+        symbol = row.get("ISU_SRT_CD") or row.get("ISU_CD")
+        name = _name(row.get("ISU_ABBRV") or row.get("ISU_NM"))
+        net = _number(row.get("NETBID_TRDVAL", row.get("NETBUY_TRDVAL")), integer=True)
+        if is_korean_security_symbol(symbol) and name and net and net > 0:
+            buys[symbol] = {"symbol": symbol, "name": name, "net_buy": net}
+    return sorted(buys.values(), key=lambda row: (-row["net_buy"], row["symbol"]))
+
+
+def clean_market_overview(data, cutoff, *, closing=False):
+    stamp = _stamp(_dict(data).get("as_of"), cutoff, 7)
+    if not stamp or data.get("present") is not True:
+        return {"present": False}
+    try:
+        session = date.fromisoformat(data["session"])
+        if session > stamp.astimezone(KST).date() or (cutoff.astimezone(KST).date() - session).days > 7:
+            return {"present": False}
+    except (TypeError, ValueError, KeyError):
+        return {"present": False}
+    result = {"present": True, "as_of": stamp.isoformat(), "session": session.isoformat(), "investor_flow": {}}
+    for key in ("kospi", "kosdaq"):
+        index = _dict(data.get(key))
+        value, rate = _number(index.get("value")), _pct(index.get("change_pct"))
+        timestamps = []
+        if "as_of" in index:
+            timestamps.append(_stamp(index["as_of"], stamp, 7))
+        if "localTradedAt" in index:
+            timestamps.append(_kr_traded_at(index, stamp))
+        timestamp_ok = all(t and t.astimezone(KST).date() == session for t in timestamps)
+        if closing:
+            # The envelope records the fetch time, which can be hours after the last index tick.
+            market_close = datetime.combine(session, datetime.min.time(), KST).replace(hour=15, minute=30)
+            timestamp_ok = timestamp_ok and (min(timestamps) >= market_close if timestamps else _closed_index(index))
+        if value and value > 0 and rate is not None and timestamp_ok:
+            result[key] = {"value": value, "change_pct": rate, "equal_avg_pct": _pct(index.get("equal_avg_pct"))}
+            if timestamps:
+                result[key]["as_of"] = min(timestamps).isoformat()
+            if _closed_index(index):
+                result[key]["market_status"] = "CLOSE"
+        flow = _dict(_dict(data.get("investor_flow")).get(key))
+        totals = {k: net for k in INVESTORS.values() if (net := _number(flow.get(k), integer=True)) is not None}
+        if totals:
+            result["investor_flow"][key] = totals
+    for group in ("foreign_top_buys", "institution_top_buys", "dual_buys"):
+        rows = {}
+        for row in _rows(data.get(group)):
+            symbol, name = row.get("symbol"), _name(row.get("name"))
+            net = _number(row.get("net_buy"), integer=True)
+            if is_korean_security_symbol(symbol) and name and net and net > 0:
+                rows[symbol] = {"symbol": symbol, "name": name, "net_buy": net}
+        result[group] = sorted(rows.values(), key=lambda row: (-row["net_buy"], row["symbol"]))[:3]
+    if not any(result.get(key) for key in ("kospi", "kosdaq", "investor_flow", "foreign_top_buys",
+                                           "institution_top_buys", "dual_buys")):
+        return {"present": False}
+    return result
+
+
+def collect_kr_flow(cutoff, phase, daily_session=None, *, fetch=None, clock=None):
+    """Amounts use won throughout. Only compare single-session, unscaled KRX data."""
+    today = cutoff.astimezone(KST).date()
+    indices = {}
+    for market in KR_MARKETS:
+        payload = _request(fetch, f"https://m.stock.naver.com/api/index/{market}/basic", {})
+        index = parse_kr_index(payload, market, instant(clock()) if clock else cutoff)
+        if index:
+            indices[market] = index
+    dates = {market: instant(index["as_of"]).astimezone(KST).date() for market, index in indices.items()}
+    session = today
+    if phase == "PRE_MARKET":
+        previous = [day for day in dates.values() if day < today]
+        if daily_session:
+            previous.append(date.fromisoformat(daily_session))
+        session = max((day for day in previous if day < today), default=None)
+        if not session or (today - session).days > 7:
+            return {"present": False}
+    iso_day = session.isoformat()
+    params = {"strtDd": session.strftime("%Y%m%d"), "endDd": session.strftime("%Y%m%d"),
+              "share": "1", "money": "1", "locale": "ko_KR"}
+    result = {"present": True, "as_of": cutoff.isoformat(), "session": iso_day, "investor_flow": {}}
+    for market, market_id in KR_MARKETS.items():
+        if dates.get(market) == session:
+            result[market.lower()] = indices[market]
+        payload = _request(fetch, KRX_STAT, {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02202",
+                                            "mktId": market_id, "inqTpCd": "2", "trdVolVal": "2", "askBid": "3",
+                                            "etf": "", "etn": "", "elw": ""})
+        result["investor_flow"][market.lower()] = parse_investors(payload, iso_day)
+    buys = {}
+    for key, code in (("foreign", "9000"), ("institution", "7050")):
+        payload = _request(fetch, KRX_STAT, {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02401",
+                                            "mktId": "ALL", "invstTpCd": code})
+        buys[key] = parse_buys(payload, iso_day)
+        result[key + "_top_buys"] = buys[key][:3]
+    # Intersect before truncating each list. A dual buy can fall outside either top three.
+    institutions = {row["symbol"]: row["net_buy"] for row in buys["institution"]}
+    result["dual_buys"] = [
+        {**row, "net_buy": row["net_buy"] + institutions[row["symbol"]]}
+        for row in buys["foreign"] if row["symbol"] in institutions
+    ]
+    # An intraday tick can arrive after the batch started. Never backdate the observation.
+    if clock:
+        cutoff = instant(clock())
+        if cutoff.astimezone(KST).date() != today:
+            return {"present": False}
+        result["as_of"] = cutoff.isoformat()
+    return clean_market_overview(result, cutoff, closing=phase == "CLOSE")
+
+
+def collect_sectors(session, *, fetch=None):
+    """KRX 12025. Only the sector name is needed, never the prices in this response."""
+    if not session:
+        return {}
+    sectors = {}
+    for market_id in KR_MARKETS.values():
+        data = _request(fetch, KRX_STAT, {"bld": "dbms/MDC/STAT/standard/MDCSTAT03901",
+                                        "trdDd": session.replace("-", ""), "mktId": market_id, "locale": "ko_KR"})
+        for row in _rows(data.get("block1")):
+            symbol, label = row.get("ISU_SRT_CD"), _name(row.get("IDX_IND_NM"))
+            if is_korean_security_symbol(symbol) and label:
+                sectors[symbol] = label
+    return sectors
+
+
+def _payload(raw):
+    try:
+        return _dict(json.loads(raw))
+    except (TypeError, ValueError, RecursionError):
+        return {}
+
+
+class SessionPrices:
+    """Latest valid price per symbol at the requested KST instant, never at the later timer time."""
+
+    def __init__(self, phase, cutoff, closes):
+        self.key, hour, minute = SNAPSHOTS[phase]
+        self.target = cutoff.astimezone(KST).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        self.start = self.target - timedelta(minutes=5)
+        self.cutoff = cutoff
+        self.base = {}
+        self.base_day = None
+        self.points = {}
+        today = self.target.date().isoformat()
+        for day, bars in closes.items():
+            if (day == today if phase == "CLOSE" else day < today):
+                if (self.target.date() - date.fromisoformat(day)).days <= 7:
+                    self.base = {symbol: price for symbol, (price, _) in bars.items()}
+                    self.base_day = day
+                break
+
+    def _add(self, symbol, price, source, observed):
+        if not is_korean_security_symbol(symbol) or symbol not in self.base:
+            return
+        try:
+            stamp, received = instant(source), instant(observed)
+            if not (self.start <= stamp <= self.target <= self.cutoff and stamp <= received <= self.cutoff):
+                return
+            value = Decimal(str(price))
+            if not value.is_finite() or value <= 0 or abs(value.adjusted()) > 20:
+                return
+            pct = (value / self.base[symbol] - 1) * 100
+            if not -100 < pct <= 10000:
+                return
+        except (TypeError, ValueError, ArithmeticError):
+            return
+        if symbol not in self.points or (stamp, received) > self.points[symbol][:2]:
+            self.points[symbol] = (stamp, received, pct)
+
+    def read_stock(self, db):
+        if not self.base or self.cutoff < self.target:
+            return
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table, field in (("market_quotes", "source_timestamp"), ("intraday_candles", "timestamp")):
+            if table not in tables:
+                continue
+            rows = db.execute(f"""
+                SELECT symbol, {field}, observed_at, payload_json FROM {table}
+                WHERE julianday({field}) BETWEEN julianday(?) AND julianday(?)
+                  AND julianday(observed_at)<=julianday(?)
+            """, (self.start.isoformat(), self.target.isoformat(), self.cutoff.isoformat()))
+            for symbol, stamp, observed, raw in rows:
+                row = _payload(raw)
+                if row.get("symbol") != symbol or row.get("source") != TOSS_SOURCE or row.get("synthetic"):
+                    continue
+                try:
+                    if instant(row[field]) != instant(stamp) or instant(row["observed_at"]) != instant(observed):
+                        continue
+                    if table == "market_quotes":
+                        price = _market_quote_from_dict(row).last_price
+                    else:
+                        candle = _intraday_candle_from_dict(row)
+                        if not candle.volume:
+                            continue
+                        price = candle.close
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    continue
+                self._add(symbol, price, stamp, observed)
+
+    def read_daytrade(self, db):
+        if not self.base or self.cutoff < self.target:
+            return
+        rows = db.execute("""
+            SELECT e.at, o.payload FROM observations o JOIN events e ON e.id=o.event_id
+            WHERE e.kind='MARKET' AND julianday(e.at) BETWEEN julianday(?) AND julianday(?)
+        """, (self.start.isoformat(), self.cutoff.isoformat()))
+        for at, raw in rows:
+            row = _payload(raw)
+            if (row.get("market") != "INTEGRATED_KR" or row.get("issues") != []
+                    or row.get("session_id") != self.target.date().isoformat()
+                    or row.get("source") not in ("TOSS_OPENAPI", "TOSS_WEBSOCKET", "TOSS_REST_CANDLES",
+                                                 "TOSS_WS_COMPLETED_1M")):
+                continue
+            observed = _stamp(row.get("received_at_utc"), self.cutoff)
+            if not observed or observed != _stamp(at, self.cutoff):
+                continue
+            payload = _payload(row.get("payload_json"))
+            if row.get("kind") in ("price", "trade"):
+                self._add(row.get("symbol"), payload.get("price"), row.get("source_timestamp"), observed)
+            elif row.get("kind") == "candles":
+                for candle in _rows(payload.get("candles")):
+                    if (_number(candle.get("volume")) or 0) > 0:
+                        self._add(row.get("symbol"), candle.get("close"), candle.get("timestamp"), observed)
+
+    def collect(self, fetch, priority, *, clock=lambda: datetime.now(timezone.utc), pause=sleep):
+        """Bounded Toss reads only. Request completed 1m candles for later quotes in the priority list."""
+        if not self.base or fetch is None or not self.target <= self.cutoff <= self.target + timedelta(minutes=20):
+            return
+        deadline = monotonic() + 35
+        symbols = list(dict.fromkeys(s for s in [*priority, *self.base] if s in self.base and s not in self.points))
+        for start in range(0, min(len(symbols), 4000), 200):
+            if monotonic() > deadline:
+                return
+            batch = symbols[start:start+200]
+            try:
+                response = fetch(TOSS_BASE_URL + "/api/v1/prices", query={"symbols": ",".join(batch)},
+                                 timeout_seconds=TIMEOUT)
+                if getattr(response, "status", None) != 200:
+                    return
+                self.cutoff = instant(clock())
+                quotes = normalize_toss_prices(_dict(getattr(response, "payload", None)), observed_at=self.cutoff)
+                if {q.symbol for q in quotes} == set(batch):
+                    for row in quotes:
+                        self._add(row.symbol, row.last_price, row.source_timestamp, row.observed_at)
+            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError):
+                return
+            except (ProviderError, ValueError, ArithmeticError, RecursionError):
+                pass
+            pause(0.25)
+        missing = [s for s in symbols if s not in self.points]
+        for symbol in missing[:12]:
+            if monotonic() > deadline:
+                return
+            try:
+                response = fetch(TOSS_BASE_URL + "/api/v1/candles",
+                                 query={"symbol": symbol, "interval": "1m", "count": "30", "adjusted": "false"},
+                                 timeout_seconds=TIMEOUT)
+                if getattr(response, "status", None) != 200:
+                    return
+                self.cutoff = instant(clock())
+                candles = normalize_toss_candles(_dict(getattr(response, "payload", None)), symbol=symbol,
+                                                 observed_at=self.cutoff)
+                for candle in candles:
+                    if candle.volume > 0:
+                        self._add(symbol, candle.close, candle.timestamp, candle.observed_at)
+            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError):
+                return
+            except (ProviderError, ValueError, ArithmeticError, RecursionError):
+                pass
+            pause(0.5)
+
+    def changes(self):
+        return {symbol: self.points[symbol][2] for symbol in sorted(self.points)}
+
+    def section(self, stocks, news):
+        if not self.points:
+            return {"present": False}
+        changes = self.changes()
+        up = [s for s, rate in changes.items() if rate > 0]
+        down = sum(rate < 0 for rate in changes.values())
+        leaders = []
+        for symbol in sorted(up, key=changes.get, reverse=True)[:3]:
+            row = stocks[symbol]
+            leader = {"symbol": symbol, "name": row["name"], "change_pct": round(float(changes[symbol]), 2)}
+            if self.key == "after_hours":
+                leader["reason"] = next((r["title"] for r in news if r["symbol"] == symbol
+                                         and _stamp(r.get("published_at"), self.target, 1)),
+                                         "이유가 될 뉴스가 안 보여요")
+            else:
+                leader["theme"] = row.get("theme") or row.get("description", "업종 미분류")
+            leaders.append(leader)
+        return {"present": True, "as_of": self.target.isoformat(), "base_session": self.base_day,
+                "first_quote_at": min(p[0] for p in self.points.values()).isoformat(),
+                "last_quote_at": max(p[0] for p in self.points.values()).isoformat(),
+                "up_count": len(up), "down_count": down, "count": len(changes), "universe_count": len(self.base),
+                "summary": f"관측 {len(changes):,}종목 중 상승 {len(up):,} · 하락 {down:,}", "leaders": leaders}

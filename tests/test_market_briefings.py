@@ -1,5 +1,5 @@
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from research_dashboard.server import Handler
 from research_dashboard.briefing_bridge import market_briefings
 from research_dashboard.phase_b_db import research_database_path, stock_database_path
 from stock_assistant.market_briefing import publish_market_briefing
@@ -33,7 +34,10 @@ class BriefingTests(unittest.TestCase):
                     "phase": phase, "contract": "MARKET_BRIEFING_V1", "summary": str(hour),
                     "as_of": datetime(2025, 1, 2, hour, tzinfo=timezone.utc).isoformat(), "private": "ignored",
                 }, observed_at=datetime(2025, 1, 2, 8, tzinfo=timezone.utc))
-            items = market_briefings(root)["briefings"]
+            response = market_briefings(root)
+            self.assertEqual([r["summary"] for r in response["history"]], ["7", "4", "2", "0"])
+            self.assertNotIn("private", response["history"][0])
+            items = response["briefings"]
             self.assertEqual({k: v["summary"] for k, v in items.items()},
                              {"PRE_MARKET": "0", "INTRADAY": "4", "CLOSE": "7"})
             self.assertNotIn("private", items["CLOSE"])
@@ -60,18 +64,42 @@ class BriefingBatchTests(unittest.TestCase):
                                    ("intraday", "INTRADAY", 3), ("close", "CLOSE", 7)):
             stamp = datetime(2025, 1, 2, hour, tzinfo=timezone.utc)
             result = publish_market_briefing(
-                alias, stock_db=self.stock, research_db=self.research, as_of=stamp,
+                alias, stock_db=self.stock, research_db=self.research, as_of=stamp, ai_mode="off",
             )
             self.assertEqual(datetime.fromisoformat(result["observed_at"]), stamp)
             expected[phase] = {"summary": result["summary"].strip(), "as_of": stamp.isoformat(),
                                "observed_at": stamp.isoformat()}
-        self.assertEqual(market_briefings(self.root), {"present": True, "briefings": expected})
+            for key in ("headline", "issues", "checkpoints", "movers", "generator"):
+                expected[phase][key] = result[key]
+        before = self.research.read_bytes()
+        with patch("subprocess.Popen", side_effect=AssertionError("unexpected AI")):
+            response = market_briefings(self.root)
+        self.assertEqual(before, self.research.read_bytes())
+        self.assertTrue(response["present"])
+        self.assertEqual(response["briefings"], expected)
+        self.assertEqual([r["phase"] for r in response["history"]], ["CLOSE", "INTRADAY", "PRE_MARKET"])
+        self.assertIn("/market", Handler.routes)
+
+    def test_history_limit_does_not_hide_older_phase(self):
+        db = ResearchData(self.research, source_database=self.stock)
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for n in range(33):
+            stamp = start + timedelta(days=n)
+            latest = db.put("market_briefing", "ALL", {
+                "contract": "MARKET_BRIEFING_V1", "phase": "CLOSE" if n else "PRE_MARKET",
+                "as_of": stamp.isoformat(), "summary": str(n), "sources": {"private": True},
+            }, observed_at=stamp)
+        response = market_briefings(self.root)
+        self.assertEqual(response["briefings"]["PRE_MARKET"]["summary"], "0")
+        self.assertEqual([r["summary"] for r in response["history"]], [str(i) for i in range(32, 2, -1)])
+        self.assertEqual(response["history"][0]["id"], latest)
+        self.assertNotIn("sources", response["history"][0])
 
     def run_cli(self, *extra):
         script = Path(__file__).resolve().parents[1] / "scripts" / "run_market_briefing.py"
         return subprocess.run(
             [sys.executable, "-X", "utf8", str(script), "--root", str(self.root),
-             "--phase", "pre-market", "--as-of", "2025-01-02T08:40:00+09:00", *extra],
+             "--phase", "pre-market", "--ai-mode", "off", "--as-of", "2025-01-02T08:40:00+09:00", *extra],
             cwd=self.root, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             capture_output=True, encoding="utf-8", timeout=30,
         )
@@ -121,3 +149,36 @@ class BriefingBatchTests(unittest.TestCase):
                 self.assertTrue(result.stderr.strip())
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse((self.root / "missing.db").exists())
+
+    def test_surrogate_text_does_not_break_utf8_response(self):
+        db = ResearchData(self.research, source_database=self.stock)
+        stamp = datetime(2025, 1, 2, tzinfo=timezone.utc)
+        base = {"contract": "MARKET_BRIEFING_V1", "phase": "CLOSE", "as_of": stamp.isoformat()}
+        bad = "\ud800"
+        for summary in ("안전한 본문", bad):
+            identifier = db.put("market_briefing", "ALL", {**base, "summary": str(len(summary))}, observed_at=stamp)
+            record = {**base, "summary": summary, "headline": bad, "checkpoints": [bad, "정상"],
+                      "issues": [{"title": "제목", "detail": bad}],
+                      "movers": {"session": bad, "gainers": [{"symbol": "005930", "name": bad}]}}
+            with closing(sqlite3.connect(self.research)) as conn, conn:
+                conn.execute("UPDATE research_inputs SET payload_json=? WHERE input_id=?",
+                             (json.dumps(record), identifier))
+        result = market_briefings(self.root)
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(len(result["history"]), 1)
+        item = result["briefings"]["CLOSE"]
+        self.assertEqual(item["summary"], "안전한 본문")
+        self.assertNotIn("headline", item)
+        self.assertEqual(item["checkpoints"], ["정상"])
+        self.assertEqual(item["issues"], [])
+        self.assertEqual(item["movers"]["gainers"], [])
+
+    def test_latest_and_history_share_microsecond_and_rowid_order(self):
+        db = ResearchData(self.research, source_database=self.stock)
+        stamp = datetime(2025, 1, 2, tzinfo=timezone.utc)
+        for summary, micros in (("first", 201), ("second", 201), ("older", 200)):
+            db.put("market_briefing", "ALL", {"contract": "MARKET_BRIEFING_V1", "phase": "CLOSE",
+                   "as_of": stamp.isoformat(), "summary": summary}, observed_at=stamp.replace(microsecond=micros))
+        result = market_briefings(self.root)
+        self.assertEqual([row["summary"] for row in result["history"]], ["second", "first", "older"])
+        self.assertEqual(result["briefings"]["CLOSE"]["summary"], result["history"][0]["summary"])

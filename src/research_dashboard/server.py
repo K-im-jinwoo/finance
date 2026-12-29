@@ -129,7 +129,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server: DashboardServer
-    routes = ("/", "/longterm", "/daytrade", "/experiments", "/research", "/swing", "/ops")
+    routes = ("/", "/market", "/longterm", "/daytrade", "/experiments", "/research", "/swing", "/ops")
     legacy_paths = LEGACY_FILES.keys()
     read_only = False
     phase_b_available = None

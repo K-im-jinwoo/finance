@@ -13,11 +13,14 @@ it('shows the estimate, indicator and supplemental pattern', () => {
   for (const value of ['2배', '52', '삼중바닥', /적삼병/]) expect(screen.getByText(value)).toBeTruthy()
 })
 
-it('keeps empty phases separate from the saved market commentary', async () => {
+it('shows only the newest saved phase and first line for legacy commentary', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ present: true, briefings: {
-    INTRADAY: { as_of: '2025-01-02T03:00:00Z', summary: '장중 시황 예시' },
+    INTRADAY: { as_of: '2025-01-02T03:00:00Z', summary: '장중 시황 예시\n원문 상세' },
+    CLOSE: { as_of: '2025-01-01T06:30:00Z', summary: '전일 마감' },
   } })))
   render(<PollProvider defaultInterval={0}><MarketBriefings /></PollProvider>)
   expect(await screen.findByText('장중 시황 예시')).toBeTruthy()
-  expect(screen.getAllByText('저장된 브리핑 없음')).toHaveLength(2)
+  expect(screen.getByText('장중')).toBeTruthy()
+  expect(screen.queryByText(/원문 상세|전일 마감|저장된 브리핑 없음/)).toBeNull()
+  expect(screen.getByRole('link', { name: '증시 전체 보기 ↗' }).getAttribute('href')).toBe('/market')
 })

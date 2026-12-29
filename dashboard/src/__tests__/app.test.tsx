@@ -96,7 +96,7 @@ it('navigates from the overview without reloading and preserves the selected exp
 })
 
 function mockPhaseB(extra: Record<string, unknown> = {}) {
-  const routes = ['/', '/longterm', '/daytrade', '/experiments', '/research', '/swing', '/ops']
+  const routes = ['/', '/market', '/longterm', '/daytrade', '/experiments', '/research', '/swing', '/ops']
   const endpoints: Record<string, unknown> = {
     '/api/capabilities': { read_only: false, orders_enabled: false, telegram_delivery_enabled: false,
       routes, phase_b_available: true },
@@ -176,7 +176,8 @@ it('keeps the four mobile destinations in order and highlights More for secondar
   expect(screen.getByText('모의')).toBeTruthy()
   fireEvent.click(more)
   const drawer = within(screen.getByRole('dialog'))
-  expect(drawer.getAllByRole('link').map(link => link.textContent)).toEqual(['종목 리서치', '운영 상태'])
+  expect(drawer.getAllByRole('link').map(link => link.textContent)).toEqual(['증시', '종목 리서치', '운영 상태'])
+  expect(drawer.getByRole('link', { name: '증시' }).getAttribute('href')).toBe('/market')
   fireEvent.change(drawer.getByRole('combobox', { name: '손익 색상' }), { target: { value: 'global' } })
   expect(document.documentElement.dataset.pnl).toBe('global')
   fireEvent.change(drawer.getByRole('combobox', { name: '자동 새로고침 주기' }), { target: { value: '0' } })
@@ -188,6 +189,18 @@ it('keeps the four mobile destinations in order and highlights More for secondar
   await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
   expect(window.scrollTo).toHaveBeenLastCalledWith(0, 0)
   expect(document.activeElement).toBe(screen.getByRole('main'))
+})
+
+it('opens the market page immediately after home in the sidebar', async () => {
+  mockPhaseB()
+  window.history.replaceState(null, '', '/research')
+  render(<App />)
+  const menu = within(await screen.findByRole('navigation', { name: '대시보드 메뉴' }))
+  const link = await menu.findByRole('link', { name: '증시' })
+  expect(menu.getAllByRole('link').slice(0, 2).map(a => a.textContent)).toEqual(['통합 홈', '증시'])
+  fireEvent.click(link)
+  expect(await screen.findByRole('heading', { name: '증시', level: 1 })).toBeTruthy()
+  expect(await screen.findByText('저장된 브리핑이 없습니다.')).toBeTruthy()
 })
 
 function Probe({ path, immutable }: { path: string; immutable?: boolean }) {

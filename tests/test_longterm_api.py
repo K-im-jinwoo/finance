@@ -94,7 +94,7 @@ class LongTermApiTests(unittest.TestCase):
 
     def test_oracle_routes_readonly_sources_and_default_hosts(self):
         self.start(OracleDashboardServer)
-        routes = ["/", "/longterm", "/daytrade", "/research", "/swing", "/ops"]
+        routes = ["/", "/market", "/longterm", "/daytrade", "/research", "/swing", "/ops"]
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         for route in [*routes, "/hermes"]:
             self.assertEqual(self.request(route)[0], 200)

@@ -167,6 +167,8 @@ class DartResearchCollector:
                 else:
                     p = self._call(self.client.company_profile, corp_code=code)
                     profile = {"kind": p.kind.value, "fiscal_month": p.fiscal_month}
+                    if getattr(p, "industry_code", None):
+                        profile["industry_code"] = p.industry_code
                     self.store.put("dart_profile", security.symbol, profile, observed_at=self.clock())
                 security = replace(security, company_kind=CompanyKind(profile["kind"]))
                 if security.company_kind is not CompanyKind.GENERAL or profile["fiscal_month"] != 12:

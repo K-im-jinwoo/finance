@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 from time import time
@@ -18,26 +19,34 @@ from stock_assistant.providers.toss import TOSS_BASE_URL
 from stock_assistant.validation import validate_analysis_time
 
 
+def _unavailable(reason):
+    logging.getLogger("stock_assistant.briefing_feeds").info(
+        "toss_cache reason=%s", reason, extra={"stage": "token_cache", "reason": reason})
+    return None
+
+
 def _toss_reader():
     """Reuse the atomic, client-bound cache without locking, renewing or invalidating it."""
     directory = os.getenv("DAYTRADE_TOKEN_CACHE") or os.getenv("STOCK_TOSS_AUTH_CACHE_DIR")
     client_file = os.getenv("DAYTRADE_CLIENT_ID_FILE")
     if not directory or not client_file:
-        return None
+        return _unavailable("missing_token")
     try:
         client = Path(client_file)
         if not client.is_file() or client.stat().st_size > 4096:
-            return None
+            return _unavailable("invalid_cache")
         client_id = client.read_text(encoding="utf-8").strip()
         cache = SharedTokenCache(directory, client_id)
         if (not client_id or cache.directory.resolve() != cache.directory or cache.path.is_symlink()
                 or not cache.path.is_file() or (os.name != "nt" and cache.directory.stat().st_mode & 0o077)):
-            return None
+            return _unavailable("invalid_cache")
         value = cache.read()
-        if not value or value["valid_until"] < time() + 90 or not value["token"].isprintable():
-            return None
+        if value and value["valid_until"] < time() + 90:
+            return _unavailable("expired_token")
+        if not value or not value["token"].isprintable():
+            return _unavailable("invalid_cache")
     except (OSError, ValueError, RuntimeError, OverflowError):
-        return None
+        return _unavailable("unreadable_cache")
     opener = build_opener(NoRedirect())
 
     def fetch(url, *, query, timeout_seconds):
@@ -52,6 +61,7 @@ def _toss_reader():
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--phase", required=True, help="pre-market, intraday or close")

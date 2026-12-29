@@ -25,6 +25,16 @@ function mount(Page: typeof Market, payload: unknown = data) {
   render(<PollProvider defaultInterval={0}><Page /></PollProvider>)
 }
 
+it.each([
+  ['PRE_MARKET', '오늘 볼 이슈 TOP 3'],
+  ['INTRADAY', '지금 뜨는 이슈 TOP 3'],
+  ['CLOSE', '오늘 뜬 이슈 TOP 3'],
+])('labels only the top three home issues for %s', async (phase, title) => {
+  mount(MarketBriefings, { present: true, briefings: { [phase]: { ...latest, phase } } })
+  expect(await screen.findByText(title)).toBeTruthy()
+  expect(screen.getAllByText(/^이슈 \d$/).map(node => node.textContent)).toEqual(['이슈 1', '이슈 2', '이슈 3'])
+})
+
 it('keeps the home card compact and shows KST and signed changes', async () => {
   mount(MarketBriefings)
   expect(await screen.findByText('반도체 강세')).toBeTruthy()
@@ -201,11 +211,75 @@ it('partitions 16 non-overlapping areas and exposes the full leader on hover and
   expect(tiles[15].getAttribute('aria-label')).toContain('-15%')
 })
 
+const newsTitles = ['지금 뉴스 키워드 TOP 4', '오늘 나온 공시·뉴스']
+const followup = '아침에 본 이슈, 지금은'
+it.each([
+  { phase: 'PRE_MARKET', main: ['지금 프리마켓', '간밤 미국장', '어제 국장', '오늘 체크할 것', '오늘 볼 이슈', '오늘 일정'],
+    extra: ['한눈에 보기', '등락률 분포', '오늘의 상한가', ...newsTitles] },
+  { phase: 'INTRADAY', main: ['지금 시장', '등락률 분포', '지금 테마맵', '지금 뜨는 이슈', followup, ...newsTitles, '마감까지 볼 것'],
+    extra: ['한눈에 보기', '장중 시세', '오늘의 상한가', '오늘 일정'] },
+  { phase: 'CLOSE', main: ['한눈에 보기', '오늘 시장', '등락률 분포', '오늘 뜬 이슈', '오늘 테마맵', '오늘의 상한가', '내일 볼 것', '내일부터 일정'],
+    extra: ['시간외에서 오른 종목', followup, ...newsTitles] },
+])('orders the $phase main panels and keeps supplementary V1 evidence accessible', async ({ phase, main, extra }) => {
+  const session = '2026-12-28'
+  const snapshot = { present: true, count: 1, universe_count: 1, up_count: 1, down_count: 0,
+    as_of: latest.as_of, first_quote_at: latest.as_of, last_quote_at: latest.as_of, base_session: session, leaders: [stock] }
+  const item = { ...latest, phase, theme_summary: themeSummary, highlights: ['첫째', '둘째', '셋째'],
+    pre_market: snapshot, intraday_snapshot: snapshot, after_hours: snapshot,
+    us_market: { present: true, as_of: latest.as_of, indices: [{ code: '^GSPC', name: 'S&P500', value: 5600, change_pct: 1 }], featured: [] },
+    market_overview: { present: true, session, as_of: latest.as_of, kospi: { value: 2510, change_pct: 1 },
+      investor_flow: {}, foreign_top_buys: [], institution_top_buys: [], dual_buys: [] },
+    distribution: { present: true, session, up: 1, flat: 0, down: 0, buckets: [{ label: '+5~10%', count: 1 }] },
+    upper_limits: { present: true, session, count: 1, leaders: [stock], others: [] },
+    news_keywords: [{ keyword: '장비', summary: '소식' }], disclosures_news: [{ ...stock, kind: 'NEWS', title: '공급 계약' }],
+    issue_followup: [{ ...stock, prev_pct: 1, current_pct: 2 }],
+    schedule: [session, '2026-12-29'].map(date => ({ date, label: '행사', kind: 'IPO' })) }
+  mount(Market, { present: true, history: [item] })
+  const toggle = await screen.findByText('보조 자료')
+  const details = toggle.closest('details')!
+  expect(toggle.tagName).toBe('SUMMARY')
+  expect(details.classList.contains('system-details')).toBe(true)
+  expect(details.open).toBe(false)
+  let prior = screen.getByText('시황 브리핑')
+  for (const label of main) {
+    const node = screen.getByText(label)
+    expect(node.closest('details')).toBeNull()
+    expect(prior.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    prior = node
+  }
+  expect(screen.getByText('원문 브리핑').closest('details')).not.toBe(details)
+  fireEvent.click(toggle)
+  expect(details.open).toBe(true)
+  if (phase === 'PRE_MARKET') expect(screen.queryByText(followup)).toBeNull()
+  for (const label of [...extra, '주도 종목 스냅샷']) expect(screen.getByText(label).closest('details')).toBe(details)
+  if (phase === 'CLOSE') {
+    expect(screen.getByText('2026-12-28 일봉 기준')).toBeTruthy()
+    expect(screen.queryByText('지금 테마맵')).toBeNull()
+  }
+  if (phase === 'INTRADAY') expect(screen.getByText('2026-12-28 12:00 관측')).toBeTruthy()
+})
+
+it('identifies the previous session independently on the close distribution, map and limits', async () => {
+  const session = '2026-12-24'
+  mount(Market, { present: true, history: [{ ...latest, theme_summary: { ...themeSummary, session },
+    distribution: { present: true, session, up: 2, flat: 0, down: 0, buckets: [{ label: '+5~10%', count: 2 }] },
+    upper_limits: { present: true, session, count: 1, leaders: [stock], others: [] } }] })
+  await screen.findByText('오늘 테마맵')
+  for (const label of ['오늘 테마맵', '등락률 분포', '직전 거래일 상한가']) {
+    const panel = screen.getByText(label).closest('section')!
+    expect(panel.textContent).toContain(session)
+    expect(panel.textContent).toContain('직전 거래일')
+  }
+  expect(screen.queryByText('오늘의 상한가')).toBeNull()
+  expect(screen.queryByText(/12:00 관측/)).toBeNull()
+})
+
 it('switches rankings, phases and older records of the same phase', async () => {
   mount(Market)
   expect(await screen.findByText('설명 4')).toBeTruthy()
   expect(screen.getByText('환율 확인')).toBeTruthy()
   const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+  fireEvent.click(screen.getByText('보조 자료'))
   expect(within(screen.getByRole('table')).getByText('1,230억 원')).toBeTruthy()
   click('거래대금 상위')
   expect(screen.getByText('거래종목')).toBeTruthy()

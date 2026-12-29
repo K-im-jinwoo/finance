@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { unavailableReason } from '../api/phaseB'
 import {
-  BriefingHeader, headline, Issues, markets, phaseKeys, phases, useBriefings, type Briefing, type MarketKey, type Phase,
+  BriefingHeader, headline, Issues, issueTitles, markets, phaseKeys, phases, useBriefings, type Briefing, type MarketKey, type Phase,
 } from '../components/MarketBriefings'
 import { ThemeMap, type ThemeSummary } from '../components/ThemeMap'
 import { Badge, Empty, Panel, Pnl, ResourceState, Table } from '../components/ui'
@@ -115,7 +115,7 @@ function Breadth({ item }: { item: Briefing }) {
   const dist = item.distribution
   if (!dist?.present) return null
   const max = Math.max(1, ...dist.buckets.map(row => row.count))
-  return <Panel title="등락률 분포" actions={<span className="muted">{dist.session} 기준</span>}>
+  return <Panel title="등락률 분포" actions={<span className="muted">{dist.session !== dayOf(item) && '직전 거래일 · '}{dist.session} 기준</span>}>
     <div className="cluster">
       <strong>{item.intraday_snapshot?.present ? '관측 종목 평균' : '전 종목 평균'} <Pnl value={dist.equal_weight_avg_pct} format={percent} /></strong>
       <span className="muted">동일가중 · 비교 가능 {numeric(dist.up + dist.flat + dist.down)}종목</span>
@@ -234,35 +234,49 @@ function Schedule({ item }: { item: Briefing }) {
 }
 
 function Detail({ item }: { item: Briefing }) {
-  const issues = !!item.issues?.length && <Panel title="지금 뜨는 이슈"><Issues issues={item.issues} /></Panel>
-  const market = item.distribution?.present || item.upper_limits?.present
-    ? <div className="market-pair"><Breadth item={item} /><UpperLimits item={item} /></div> : null
+  const pre = item.phase === 'PRE_MARKET'
+  const intraday = item.phase === 'INTRADAY'
+  const close = item.phase === 'CLOSE'
+  const issues = !!item.issues?.length && <Panel title={issueTitles[item.phase]}><Issues issues={item.issues} /></Panel>
+  const glance = !!item.highlights?.length && <div className="market-glance">
+    <h3>한눈에 보기</h3>
+    <ul>{item.highlights.map((line, index) => <li key={index}>{line}</li>)}</ul>
+  </div>
+  const checklist = !!item.checkpoints?.length && <Panel title={checks[item.phase]}>
+    <ul className="stack">{item.checkpoints.map((point, i) => <li key={i}>{point}</li>)}</ul>
+  </Panel>
+  const previous = !!item.theme_summary?.present && item.theme_summary.session !== dayOf(item)
+  const map = item.theme_summary?.present && <ThemeMap data={item.theme_summary}
+    title={close ? '오늘 테마맵' : '지금 테마맵'} previous={previous}
+    live={intraday && !previous && !!item.intraday_snapshot?.present} />
+  const extras = [
+    !close && glance,
+    pre && item.distribution?.present && <Breadth item={item} />,
+    !close && item.upper_limits?.present && <UpperLimits item={item} />,
+    (intraday ? item.intraday_snapshot?.present : close && item.after_hours?.present) && <SnapshotCard item={item} />,
+    close && !!item.issue_followup?.length && <Followup item={item} />,
+    !intraday && !!(item.news_keywords?.length || item.disclosures_news?.length) && <News item={item} />,
+    intraday && item.schedule?.some(row => row.date === dayOf(item)) && <Schedule item={item} />,
+    item.movers && rankings.some(([key]) => item.movers?.[key]?.length) && <Movers movers={item.movers} />,
+  ].filter(Boolean)
   return <>
     <Panel title="시황 브리핑">
       <BriefingHeader item={item} />
-      {!!item.highlights?.length && <div className="market-glance">
-        <h3>한눈에 보기</h3>
-        <ul>{item.highlights.map((line, index) => <li key={index}>{line}</li>)}</ul>
-      </div>}
+      {close && glance}
     </Panel>
-    {item.phase === 'PRE_MARKET' && <>
-      <UsMarket item={item} /><DomesticMarket item={item} /><SnapshotCard item={item} />
-      <News item={item} />{issues}<Schedule item={item} />{market}
-    </>}
-    {item.phase === 'INTRADAY' && <>
-      <DomesticMarket item={item} />
-      <SnapshotCard item={item} /><Followup item={item} />
-      {item.theme_summary?.present && <ThemeMap data={item.theme_summary} live={!!item.intraday_snapshot?.present} />}
-      {market}{issues}<News item={item} /><Schedule item={item} />
-    </>}
-    {item.phase === 'CLOSE' && <>
-      <DomesticMarket item={item} />
-      {market}<SnapshotCard item={item} />{issues}<Followup item={item} /><News item={item} /><Schedule item={item} />
-    </>}
-    {!!item.checkpoints?.length && <Panel title={checks[item.phase]}>
-      <ul className="stack">{item.checkpoints.map((point, i) => <li key={i}>{point}</li>)}</ul>
-    </Panel>}
-    {item.movers && rankings.some(([key]) => item.movers?.[key]?.length) && <Movers movers={item.movers} />}
+    {pre && <><SnapshotCard item={item} /><UsMarket item={item} /></>}
+    <DomesticMarket item={item} />
+    {pre ? checklist : <Breadth item={item} />}
+    {intraday && map}
+    {issues}
+    {intraday && <><Followup item={item} /><News item={item} /></>}
+    {close && <>{map}<UpperLimits item={item} /></>}
+    {!pre && checklist}
+    {!intraday && <Schedule item={item} />}
+    {!!extras.length && <details className="system-details">
+      <summary>보조 자료</summary>
+      <div className="stack">{extras.map((section, i) => <div key={i}>{section}</div>)}</div>
+    </details>}
     <details className="system-details" open={!item.headline && item.summary.trim() !== headline(item)}>
       <summary>원문 브리핑</summary>
       <p className="market-original">{item.summary}</p>

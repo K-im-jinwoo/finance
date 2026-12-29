@@ -20,6 +20,18 @@ AT = datetime(2025, 1, 3, 8, 35, tzinfo=KST)
 
 
 class ThemeTests(unittest.TestCase):
+    def test_ksic_coverage_and_verified_name_or_business_precedence(self):
+        profiles = {f"{i:06}": {"industry_code": code} for i, code in
+                    enumerate(("24111", "30399", "58222", "24111", "99999", "24111"))}
+        profiles["000005"]["business"] = "배터리 제조"
+        rows = build_theme_dictionary({"000003": {"name": "SK하이닉스"}}, profiles, {})
+        self.assertIn("철강", rows["000000"]["theme"])
+        self.assertIn("자동차", rows["000001"]["theme"])
+        self.assertIn("소프트웨어", rows["000002"]["theme"])
+        self.assertEqual(rows["000003"]["theme"], "반도체·HBM")
+        self.assertEqual(rows["000004"], {})
+        self.assertEqual(rows["000005"]["theme"], "2차전지·리튬")
+
     def test_sources_precedence_and_unknowns_across_universe(self):
         securities = {"000001": {"name": "SK하이닉스"}, "000002": {"sector": "기타"},
                       "000003": {"name": "조선일보"}, "000004": {"industry": "자동차 부품"},
@@ -117,6 +129,19 @@ class ThemeIntegrationTests(unittest.TestCase):
         self.assertEqual(result["theme_summary"]["session"], "2025-01-02")
         self.assertEqual(result["theme_summary"]["strong_themes"][0]["theme"], "전력기기")
         self.assertIn("theme_summary", hermes.call_args.args[2])
+
+    def test_news_catalyst_does_not_reclassify_daily_leader(self):
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for day, price in (("2024-12-30", 100), ("2025-01-02", 104)):
+                db.execute("INSERT INTO ohlcv VALUES(?,?,?,?)", ("000011", day, AT.isoformat(),
+                           json.dumps({"close": price, "volume": 100})))
+        self.db.put("dart_profile", "000011", {"industry_code": "24111"}, observed_at=AT)
+        self.db.put("recent_archive_article", "000011", {
+            "title": "희토류 관련주 부각", "published_at": AT.isoformat()}, observed_at=AT)
+        result = build_market_briefing("pre-market", ai_mode="off", **self.paths)
+        self.assertEqual(result["sources"]["news"][0]["title"], "희토류 관련주 부각")
+        self.assertIn("철강", result["theme_summary"]["theme_map"][0]["theme"])
+        self.assertEqual(result["movers"]["gainers"][0]["change_pct"], 4)
 
     def test_ipo_calendar_listing_corrections_and_time_boundaries(self):
         self.db.put("market_calendar", "KR", {"calendar": {"today": {

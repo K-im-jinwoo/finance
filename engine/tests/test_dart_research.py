@@ -90,6 +90,19 @@ class DartResearchTests(unittest.TestCase):
         self.assertEqual(snapshot.ttm_period_end, date(2026, 6, 30))
         self.assertEqual(before, hashlib.sha256(self.source.read_bytes()).hexdigest())
 
+    def test_profile_persists_industry_code_with_classification(self):
+        self.run_collection()
+        profile = self.store.latest("dart_profile", "005930", as_of=AS_OF)["payload"]
+        self.assertEqual(profile["industry_code"], "26000")
+        self.assertEqual((profile["kind"], profile["fiscal_month"]), ("GENERAL", 12))
+
+    def test_fresh_legacy_profile_does_not_force_a_refetch(self):
+        legacy = {"kind": "GENERAL", "fiscal_month": 12}
+        self.store.put("dart_profile", "005930", legacy, observed_at=AS_OF-timedelta(days=1))
+        self.assertEqual(self.run_collection()["results"][0]["status"], "COLLECTED")
+        self.assertFalse(any(call[0] == "profile" for call in self.client.calls))
+        self.assertEqual(self.store.latest("dart_profile", "005930", as_of=AS_OF)["payload"], legacy)
+
     def test_same_day_no_requests_then_new_day_only_incremental_filings_and_cached_statements(self):
         self.run_collection()
         self.client.calls.clear()

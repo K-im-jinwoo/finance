@@ -1,0 +1,10 @@
+[Unit]
+Description=Save close Korean market briefing on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:40:00 Asia/Seoul
+Persistent=true
+Unit=market-briefing@close.service
+
+[Install]
+WantedBy=timers.target

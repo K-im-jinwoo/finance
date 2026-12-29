@@ -1,0 +1,10 @@
+[Unit]
+Description=Save intraday Korean market briefing on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 12:00:00 Asia/Seoul
+Persistent=true
+Unit=market-briefing@intraday.service
+
+[Install]
+WantedBy=timers.target

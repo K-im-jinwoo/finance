@@ -27,7 +27,7 @@ def checked_host(value):
 
 
 class OracleHandler(Handler):
-    routes = ("/", "/longterm", "/daytrade", "/research", "/swing", "/ops")
+    routes = ("/", "/market", "/longterm", "/daytrade", "/research", "/swing", "/ops")
     legacy_paths = ()
     read_only = True
     phase_b_available = True

@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--phase", required=True, help="pre-market, intraday or close")
     parser.add_argument("--as-of", help="ISO 8601 timestamp with UTC offset")
+    parser.add_argument("--ai-mode", choices=("auto", "hermes", "off"), default="auto")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
@@ -30,7 +31,7 @@ def main():
             if not path.is_file():
                 parser.exit(1, f"Missing {name} database. Check --root and the configured database paths.\n")
         run = build_market_briefing if args.dry_run else publish_market_briefing
-        result = run(phase, stock_db=stock, research_db=research, as_of=cutoff,
+        result = run(phase, stock_db=stock, research_db=research, as_of=cutoff, ai_mode=args.ai_mode,
                      daytrade_root=daytrade_state_path(args.root))
         print(json.dumps(result, ensure_ascii=True))
     except DB_ERRORS + (ArithmeticError,) as exc:

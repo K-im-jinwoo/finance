@@ -9,10 +9,10 @@ WorkingDirectory=/srv/finance-dashboard/current
 Environment=STOCK_DATABASE_PATH=/srv/stock-assistant/state/stock-assistant.sqlite3
 Environment=STOCK_UNIFIED_RESEARCH_DATABASE=/srv/stock-assistant/state/unified-research-inputs.sqlite3
 Environment=DAYTRADE_STATE_ROOT=/srv/daytrade/state
-ExecStart=/usr/bin/python3 -B /srv/finance-dashboard/current/scripts/run_market_briefing.py --phase %i
+ExecStart=/usr/bin/python3 -B /srv/finance-dashboard/current/scripts/run_market_briefing.py --phase %i --ai-mode auto
 NoNewPrivileges=true
-PrivateNetwork=true
+PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/srv/stock-assistant/state
+ReadWritePaths=/srv/stock-assistant/state -/home/ubuntu/.hermes/profiles/stock-market
 ReadOnlyPaths=/srv/stock-assistant/state/stock-assistant.sqlite3
 UMask=0077

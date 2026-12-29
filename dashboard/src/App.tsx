@@ -1,4 +1,4 @@
-import { Activity, CandlestickChart, FlaskConical, House, Menu, Moon, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, Sun, TrendingUp } from 'lucide-react'
+import { Activity, CandlestickChart, FlaskConical, House, Menu, Moon, Newspaper, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, Sun, TrendingUp } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { CapabilitiesProvider, PollProvider, usePolling, useResource } from './api/client'
 import type { Capabilities, PollInterval } from './api/client'
@@ -7,6 +7,7 @@ import { Badge, Drawer, PageErrorBoundary, ResourceState, Select } from './compo
 import Daytrade from './pages/Daytrade'
 import Experiments from './pages/Experiments'
 import LongTerm from './pages/LongTerm'
+import Market from './pages/Market'
 import Overview from './pages/Overview'
 import Research from './pages/Research'
 import Swing from './pages/Swing'
@@ -15,6 +16,7 @@ import { kst } from './utils/formatters'
 
 const routes = [
   { path: '/', label: '통합 홈', compact: '홈', icon: House, page: Overview },
+  { path: '/market', label: '증시', compact: '증시', icon: Newspaper, page: Market },
   { path: '/longterm', label: '장기 모의계좌', compact: '장기', icon: Activity, page: LongTerm },
   { path: '/daytrade', label: '당일 단타', compact: '단타', icon: CandlestickChart, page: Daytrade },
   { path: '/experiments', label: '계산 검증 실험', compact: '실험', icon: FlaskConical, page: Experiments },
@@ -23,7 +25,7 @@ const routes = [
   { path: '/ops', label: '운영 상태', compact: '운영', icon: Settings, page: Ops },
 ]
 const mobilePaths = ['/', '/longterm', '/swing', '/daytrade']
-const phaseBRoutes = new Set(['/research', '/swing', '/ops'])
+const phaseBRoutes = new Set(['/market', '/research', '/swing', '/ops'])
 
 export function canonicalLocation(url: URL) {
   if (url.pathname === '/hermes') return '/longterm' + url.search + url.hash
@@ -77,7 +79,7 @@ function Workspace({ path, openPath }: { path: string; openPath: (href: string) 
   const allowedRoutes = capability
     ? routes.filter(route => capability.routes.includes(route.path) && !(readOnly && route.path === '/experiments')) : []
   const tabs = mobilePaths.flatMap(href => allowedRoutes.filter(route => route.path === href))
-  const more = allowedRoutes.filter(route => route.path === '/research' || route.path === '/ops')
+  const more = allowedRoutes.filter(route => route.path === '/market' || route.path === '/research' || route.path === '/ops')
   const pageAllowed = !capability || allowedRoutes.some(route => route.path === path)
   const phaseBUnavailable = phaseBRoutes.has(path) && capability?.phase_b_available === false
   const Page = phaseBUnavailable ? null : active?.page

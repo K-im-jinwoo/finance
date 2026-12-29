@@ -58,6 +58,21 @@ class BriefingBatchTests(unittest.TestCase):
         StockRepository(self.stock)
         ResearchData(self.research, source_database=self.stock)
 
+    def test_close_theme_map_survives_v1_history_without_diagnostics(self):
+        stamp = datetime(2025, 1, 3, 9, tzinfo=timezone.utc)
+        tile = {"theme": "철강", "leader_symbol": "005930", "leader_name": "예시기업",
+                "weight": 1, "count": 1, "avg_change_pct": 4}
+        themes = {"present": True, "session": "2025-01-02", "classified_count": 1, "total_count": 2,
+                  "theme_map": [tile], "strong_themes": [tile], "weak_themes": []}
+        db = ResearchData(self.research, source_database=self.stock)
+        db.put("market_briefing", "ALL", {"contract": "MARKET_BRIEFING_V1", "phase": "CLOSE",
+               "summary": "마감 브리핑", "as_of": stamp.isoformat(), "theme_summary": themes,
+               "attempt": 2, "reason": "private-rejection", "elapsed_ms": 180}, observed_at=stamp)
+        response = market_briefings(self.root)
+        for item in (response["history"][0], response["briefings"]["CLOSE"]):
+            self.assertEqual(item["theme_summary"], themes)
+            self.assertFalse({"attempt", "reason", "elapsed_ms"} & item.keys())
+
     def test_publish_round_trip(self):
         expected = {}
         for alias, phase, hour in (("pre-market", "PRE_MARKET", 0),
@@ -145,7 +160,9 @@ class BriefingBatchTests(unittest.TestCase):
                 patch.object(batch, "SharedTokenCache") as cache_type, patch.object(batch, "Path") as client, \
                 patch.object(batch, "build_opener"), patch.object(batch, "get_json") as fetch, \
                 patch.object(batch, "time", return_value=1000):
-            self.assertIsNone(batch._toss_reader())
+            with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+                self.assertIsNone(batch._toss_reader())
+            self.assertEqual(logs.records[-1].reason, "missing_token")
             cache_type.assert_not_called()
             os.environ.update(DAYTRADE_CLIENT_ID_FILE="mock-client", DAYTRADE_TOKEN_CACHE="mock-cache")
             client.return_value.stat.return_value.st_size = 8
@@ -154,6 +171,12 @@ class BriefingBatchTests(unittest.TestCase):
             cache.directory.resolve.return_value = cache.directory
             cache.directory.stat.return_value.st_mode = 0o700
             cache.path.is_symlink.return_value = False
+            cache.read.return_value = {"token": "private-token", "valid_until": 1089}
+            with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+                self.assertIsNone(batch._toss_reader())
+            self.assertEqual(logs.records[-1].reason, "expired_token")
+            self.assertNotIn("private-token", str(vars(logs.records[-1])))
+            self.assertNotIn("fixture", str(vars(logs.records[-1])))
             for value in (None, {"token": "fixture", "valid_until": 1010}):
                 cache.read.return_value = value
                 self.assertIsNone(batch._toss_reader())
@@ -165,7 +188,7 @@ class BriefingBatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader(batch.TOSS_BASE_URL + "/api/v1/unsupported", query={}, timeout_seconds=5)
             self.assertEqual(fetch.call_count, 2)
-            self.assertEqual(cache.read.call_count, 3)
+            self.assertEqual(cache.read.call_count, 4)  # 89s remaining, missing, expired, usable
             cache.get.assert_not_called()
             cache.write.assert_not_called()
             cache.locked.assert_not_called()

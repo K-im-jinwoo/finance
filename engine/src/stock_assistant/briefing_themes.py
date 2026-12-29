@@ -44,7 +44,19 @@ THEMES = (
 BY_NAME = {name.casefold(): theme for theme, _, names in THEMES for name in names}
 INDUSTRY_PREFIXES = {
     "261": "반도체·HBM", "311": "조선", "282": "2차전지·리튬", "21": "바이오·제약",
-    "301": "자동차", "41": "건설", "42": "건설", "64": "금융·창투사",
+    "20423": "화장품", "29271": "반도체·HBM", "29280": "로봇·휴머노이드",
+    "241": "철강", "242": "비철금속", "262": "전자부품", "264": "통신",
+    "271": "바이오·제약", "281": "전력기기", "283": "전력기기",
+    "5821": "인터넷·게임", "582": "보안·AI소프트웨어", "631": "인터넷·게임",
+    "10": "식품", "11": "음료", "13": "섬유", "14": "의류", "17": "종이·펄프",
+    "19": "정유·화학", "20": "정유·화학", "22": "고무·플라스틱", "23": "비금속광물",
+    "25": "금속가공", "26": "전자기기", "27": "정밀기기", "28": "전기장비",
+    "29": "기계", "30": "자동차", "35": "전기·가스", "38": "폐기물·재활용",
+    "46": "도매", "47": "소매", "49": "운송·물류", "50": "운송·물류",
+    "51": "운송·물류", "52": "운송·물류", "59": "엔터·미디어", "60": "엔터·미디어",
+    "61": "통신", "62": "보안·AI소프트웨어", "63": "정보서비스", "68": "부동산",
+    "70": "연구개발", "90": "엔터·미디어",
+    "41": "건설", "42": "건설", "64": "금융·창투사",
     "65": "금융·창투사", "66": "금융·창투사",
 }
 
@@ -87,7 +99,8 @@ def build_theme_dictionary(securities, profiles, sectors=None, *, symbols=()):
         name = _text(security.get("name")).casefold()
         theme = _theme(label) or label or _theme(business) or BY_NAME.get(name) or _theme(industry)
         if not theme and code.isdigit():
-            theme = next((v for k, v in INDUSTRY_PREFIXES.items() if code.startswith(k)), "")
+            theme = next((INDUSTRY_PREFIXES[code[:n]] for n in range(min(len(code), 5), 1, -1)
+                          if code[:n] in INDUSTRY_PREFIXES), "")
         theme = (theme or industry)[:40]
         description = business or industry or (f"{theme} 관련 업종" if theme else "")
         result[symbol] = {k: v for k, v in (("theme", theme), ("description", description)) if v}

@@ -5,6 +5,7 @@ import { AppLink } from './AppLink'
 import type { ThemeSummary } from './ThemeMap'
 import { Badge, Empty, Panel, Pnl, ResourceState } from './ui'
 
+export const issueTitles = { PRE_MARKET: '오늘 볼 이슈', INTRADAY: '지금 뜨는 이슈', CLOSE: '오늘 뜬 이슈' }
 export const phases = { PRE_MARKET: '장전', INTRADAY: '장중', CLOSE: '장마감' }
 export type Phase = keyof typeof phases
 export const phaseKeys = Object.keys(phases) as Phase[]
@@ -118,7 +119,7 @@ export function MarketBriefings() {
     {latest && <>
       <div className="stack market-preview"><BriefingHeader item={latest} /></div>
       {!!latest.issues?.length && <>
-        <h3>지금 뜨는 이슈 TOP 3</h3>
+        <h3>{issueTitles[latest.phase]} TOP 3</h3>
         <Issues issues={latest.issues.slice(0, 3)} compact />
       </>}
     </>}

@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.client import HTTPException
 import json
+import logging
 import re
 from time import monotonic, sleep
 from urllib.parse import quote
@@ -65,17 +66,51 @@ def _name(value):
     return ""
 
 
-def _request(fetch, url, query):
+logger = logging.getLogger(__name__)
+
+
+def _diagnose(event, **fields):
+    logger.info("%s %s", event, json.dumps(fields, ensure_ascii=False), extra=fields)
+
+
+def _request(fetch, url, query, *, parser=None, session=None):
+    krx = url == KRX_STAT
+    endpoint = query["bld"].split("/")[-1] if krx else ("naver_index" if "/index/" in url else "us_chart")
+    stats = dict(endpoint=endpoint, http_status=None, stage="request", response_keys=[],
+                 raw_rows=0, date_matched_rows=0, undated_rows=0, valid_rows=0)
+    if krx:
+        stats.update(bld=endpoint, market=query.get("mktId"), investor=query.get("invstTpCd"))
     try:
-        if url == KRX_STAT:
+        if krx:
             response = (fetch or post_form_json)(url, form=query, timeout_seconds=TIMEOUT)
         else:
             response = (fetch or get_json)(url, query=query, timeout_seconds=TIMEOUT)
-        if getattr(response, "status", None) == 200:
-            return _dict(getattr(response, "payload", None))
-    except (HTTPException, OSError, ProviderError, ValueError, OverflowError, RecursionError):
-        pass
-    return {}
+        status = getattr(response, "status", None)
+        stats.update(http_status=status if isinstance(status, int) else None, stage="http")
+        if status != 200:
+            return {}
+        payload = _dict(getattr(response, "payload", None))
+        stats.update(stage="payload", response_keys=[
+            key for key in payload if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,31}", key)
+            and not re.search("token|secret|auth|password|client|api_key", key, re.I)][:24])
+        if parser:
+            stats["stage"] = "parse"
+            result = parser(payload, session, stats=stats)
+            if result:
+                stats["stage"] = "success"
+            return result
+        if payload:
+            stats["stage"] = "success"
+        return payload
+    except (HTTPException, OSError, ProviderError, ValueError, OverflowError, RecursionError) as exc:
+        context = _dict(getattr(exc, "request_context", None))
+        status = context.get("http_status")
+        stats.update(exception=type(exc).__name__, http_status=status if isinstance(status, int) else None)
+        if context.get("phase") in ("CONNECTION_OR_HEADERS", "RESPONSE_BODY", "JSON_DECODE", "RESPONSE_STATUS"):
+            stats["stage"] = context["phase"]
+        return {}
+    finally:
+        _diagnose("market_feed", **stats)
 
 
 def parse_us_chart(payload, code, cutoff):
@@ -188,38 +223,55 @@ def parse_kr_index(payload, market, cutoff):
     return None
 
 
-def _krx_rows(payload, session):
-    rows = _dict(payload).get("output", _dict(payload).get("OutBlock_1"))
+def _krx_rows(payload, session, stats=None, *, sectors=False):
+    rows = payload.get("block1") if sectors else payload.get("output", payload.get("OutBlock_1"))
+    if stats is not None:
+        stats["raw_rows"] = len(rows) if isinstance(rows, list) else 0
     for row in _rows(rows):
-        stamp = row.get("TRD_DD", row.get("BAS_DD", session))
+        if "TRD_DD" not in row and "BAS_DD" not in row:
+            if stats is not None:
+                stats["undated_rows"] += 1
+            yield row
+            continue
+        stamp = row.get("TRD_DD", row.get("BAS_DD"))
         if isinstance(stamp, str) and stamp.replace("/", "").replace("-", "") == session.replace("-", ""):
+            if stats is not None:
+                stats["date_matched_rows"] += 1
             yield row
 
 
-def parse_investors(payload, session):
+def parse_investors(payload, session, *, stats=None):
     totals = {}
-    for row in _krx_rows(payload, session):
+    for row in _krx_rows(payload, session, stats):
         # KRX 12009 daily, summary view, net trading value, won (TRDVAL2 is other corporations).
         if row.get("TRD_DD") and "TRDVAL1" in row and "TRDVAL5" not in row:
+            valid = False
             for field, key in (("TRDVAL1", "institution"), ("TRDVAL3", "retail"), ("TRDVAL4", "foreign")):
                 net = _number(row.get(field), integer=True)
                 if net is not None:
                     totals[key] = net
+                    valid = True
+            if valid and stats is not None:
+                stats["valid_rows"] += 1
             continue
         key = INVESTORS.get(_name(row.get("INVST_TP_NM")))
         net = _number(row.get("NETBID_TRDVAL", row.get("TRDVAL_NETBUY")), integer=True)
         if key and net is not None:
             totals[key] = net
+            if stats is not None:
+                stats["valid_rows"] += 1
     return totals
 
 
-def parse_buys(payload, session):
+def parse_buys(payload, session, *, stats=None):
     buys = {}
-    for row in _krx_rows(payload, session):
+    for row in _krx_rows(payload, session, stats):
         symbol = row.get("ISU_SRT_CD") or row.get("ISU_CD")
         name = _name(row.get("ISU_ABBRV") or row.get("ISU_NM"))
         net = _number(row.get("NETBID_TRDVAL", row.get("NETBUY_TRDVAL")), integer=True)
         if is_korean_security_symbol(symbol) and name and net and net > 0:
+            if stats is not None:
+                stats["valid_rows"] += 1
             buys[symbol] = {"symbol": symbol, "name": name, "net_buy": net}
     return sorted(buys.values(), key=lambda row: (-row["net_buy"], row["symbol"]))
 
@@ -297,15 +349,14 @@ def collect_kr_flow(cutoff, phase, daily_session=None, *, fetch=None, clock=None
     for market, market_id in KR_MARKETS.items():
         if dates.get(market) == session:
             result[market.lower()] = indices[market]
-        payload = _request(fetch, KRX_STAT, {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02202",
-                                            "mktId": market_id, "inqTpCd": "2", "trdVolVal": "2", "askBid": "3",
-                                            "etf": "", "etn": "", "elw": ""})
-        result["investor_flow"][market.lower()] = parse_investors(payload, iso_day)
+        query = {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02202", "mktId": market_id,
+                 "inqTpCd": "2", "trdVolVal": "2", "askBid": "3", "etf": "", "etn": "", "elw": ""}
+        result["investor_flow"][market.lower()] = _request(
+            fetch, KRX_STAT, query, parser=parse_investors, session=iso_day)
     buys = {}
     for key, code in (("foreign", "9000"), ("institution", "7050")):
-        payload = _request(fetch, KRX_STAT, {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02401",
-                                            "mktId": "ALL", "invstTpCd": code})
-        buys[key] = parse_buys(payload, iso_day)
+        query = {**params, "bld": "dbms/MDC/STAT/standard/MDCSTAT02401", "mktId": "ALL", "invstTpCd": code}
+        buys[key] = _request(fetch, KRX_STAT, query, parser=parse_buys, session=iso_day) or []
         result[key + "_top_buys"] = buys[key][:3]
     # Intersect before truncating each list. A dual buy can fall outside either top three.
     institutions = {row["symbol"]: row["net_buy"] for row in buys["institution"]}
@@ -326,14 +377,20 @@ def collect_sectors(session, *, fetch=None):
     """KRX 12025. Only the sector name is needed, never the prices in this response."""
     if not session:
         return {}
-    sectors = {}
-    for market_id in KR_MARKETS.values():
-        data = _request(fetch, KRX_STAT, {"bld": "dbms/MDC/STAT/standard/MDCSTAT03901",
-                                        "trdDd": session.replace("-", ""), "mktId": market_id, "locale": "ko_KR"})
-        for row in _rows(data.get("block1")):
+    def parse_sectors(payload, session, *, stats):
+        parsed = {}
+        for row in _krx_rows(payload, session, stats, sectors=True):
             symbol, label = row.get("ISU_SRT_CD"), _name(row.get("IDX_IND_NM"))
             if is_korean_security_symbol(symbol) and label:
-                sectors[symbol] = label
+                parsed[symbol] = label
+                stats["valid_rows"] += 1
+        return parsed
+
+    sectors = {}
+    for market_id in KR_MARKETS.values():
+        query = {"bld": "dbms/MDC/STAT/standard/MDCSTAT03901", "trdDd": session.replace("-", ""),
+                 "mktId": market_id, "locale": "ko_KR"}
+        sectors.update(_request(fetch, KRX_STAT, query, parser=parse_sectors, session=session))
     return sectors
 
 
@@ -355,6 +412,8 @@ class SessionPrices:
         self.base = {}
         self.base_day = None
         self.points = {}
+        self.outside_window = 0
+        self.candle_fills = 0
         today = self.target.date().isoformat()
         for day, bars in closes.items():
             if (day == today if phase == "CLOSE" else day < today):
@@ -369,6 +428,7 @@ class SessionPrices:
         try:
             stamp, received = instant(source), instant(observed)
             if not (self.start <= stamp <= self.target <= self.cutoff and stamp <= received <= self.cutoff):
+                self.outside_window += 1
                 return
             value = Decimal(str(price))
             if not value.is_finite() or value <= 0 or abs(value.adjusted()) > 20:
@@ -381,8 +441,14 @@ class SessionPrices:
         if symbol not in self.points or (stamp, received) > self.points[symbol][:2]:
             self.points[symbol] = (stamp, received, pct)
 
+    def _log(self, stage, reason, **fields):
+        _diagnose("session_prices", snapshot=self.key, stage=stage, reason=reason,
+                  outside_window=self.outside_window, candle_fills=self.candle_fills,
+                  observed_count=len(self.points), **fields)
+
     def read_stock(self, db):
         if not self.base or self.cutoff < self.target:
+            self._log("read_stock", "no_base" if not self.base else "outside_window")
             return
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table, field in (("market_quotes", "source_timestamp"), ("intraday_candles", "timestamp")):
@@ -411,8 +477,12 @@ class SessionPrices:
                     continue
                 self._add(symbol, price, stamp, observed)
 
+        self._log("read_stock", "observed" if self.points else "no_valid_rows")
+
     def read_daytrade(self, db):
+        before = len(self.points)
         if not self.base or self.cutoff < self.target:
+            self._log("read_daytrade", "no_base" if not self.base else "outside_window")
             return
         rows = db.execute("""
             SELECT e.at, o.payload FROM observations o JOIN events e ON e.id=o.event_id
@@ -436,51 +506,69 @@ class SessionPrices:
                     if (_number(candle.get("volume")) or 0) > 0:
                         self._add(row.get("symbol"), candle.get("close"), candle.get("timestamp"), observed)
 
+        self._log("read_daytrade", "observed" if len(self.points) > before else "no_new_symbols")
+
     def collect(self, fetch, priority, *, clock=lambda: datetime.now(timezone.utc), pause=sleep):
         """Bounded Toss reads only. Request completed 1m candles for later quotes in the priority list."""
-        if not self.base or fetch is None or not self.target <= self.cutoff <= self.target + timedelta(minutes=20):
-            return
+        self.candle_fills = 0
+        reason = "failed"
+        try:
+            reason = self._collect(fetch, priority, clock, pause)
+        finally:
+            self._log("collect", reason or "complete")
+
+    def _collect(self, fetch, priority, clock, pause):
+        if fetch is None:
+            return "missing_token"
+        if not self.base:
+            return "no_base"
+        if not self.target <= self.cutoff <= self.target + timedelta(minutes=20):
+            return "outside_window"
         deadline = monotonic() + 35
         symbols = list(dict.fromkeys(s for s in [*priority, *self.base] if s in self.base and s not in self.points))
         for start in range(0, min(len(symbols), 4000), 200):
             if monotonic() > deadline:
-                return
+                return "deadline"
             batch = symbols[start:start+200]
             try:
                 response = fetch(TOSS_BASE_URL + "/api/v1/prices", query={"symbols": ",".join(batch)},
                                  timeout_seconds=TIMEOUT)
                 if getattr(response, "status", None) != 200:
-                    return
+                    return "http_error"
                 self.cutoff = instant(clock())
                 quotes = normalize_toss_prices(_dict(getattr(response, "payload", None)), observed_at=self.cutoff)
                 if {q.symbol for q in quotes} == set(batch):
                     for row in quotes:
                         self._add(row.symbol, row.last_price, row.source_timestamp, row.observed_at)
-            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError):
-                return
-            except (ProviderError, ValueError, ArithmeticError, RecursionError):
-                pass
+                else:
+                    self._log("prices", "symbol_set_mismatch", requested=len(batch), returned=len(quotes))
+            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError) as exc:
+                return type(exc).__name__
+            except (ProviderError, ValueError, ArithmeticError, RecursionError) as exc:
+                self._log("normalize", type(exc).__name__)
             pause(0.25)
         missing = [s for s in symbols if s not in self.points]
         for symbol in missing[:12]:
             if monotonic() > deadline:
-                return
+                return "deadline"
             try:
                 response = fetch(TOSS_BASE_URL + "/api/v1/candles",
                                  query={"symbol": symbol, "interval": "1m", "count": "30", "adjusted": "false"},
                                  timeout_seconds=TIMEOUT)
                 if getattr(response, "status", None) != 200:
-                    return
+                    return "http_error"
                 self.cutoff = instant(clock())
                 candles = normalize_toss_candles(_dict(getattr(response, "payload", None)), symbol=symbol,
                                                  observed_at=self.cutoff)
                 for candle in candles:
                     if candle.volume > 0:
                         self._add(symbol, candle.close, candle.timestamp, candle.observed_at)
-            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError):
-                return
-            except (ProviderError, ValueError, ArithmeticError, RecursionError):
-                pass
+                if symbol in self.points:
+                    self.candle_fills += 1
+            except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError) as exc:
+                return type(exc).__name__
+            except (ProviderError, ValueError, ArithmeticError, RecursionError) as exc:
+                self._log("normalize", type(exc).__name__)
             pause(0.5)
 
     def changes(self):

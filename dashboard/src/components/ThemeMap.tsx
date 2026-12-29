@@ -58,7 +58,7 @@ function partition(rows: Weighted[], box: Box): Cell[] {
   return [...partition(rows.slice(0, split), a), ...partition(rows.slice(split), b)]
 }
 
-export function ThemeMap({ data, live }: { data: ThemeSummary; live: boolean }) {
+export function ThemeMap({ data, live, title = '지금 테마맵', previous }: { data: ThemeSummary; live: boolean; title?: string; previous?: boolean }) {
   const figure = useRef<HTMLElement>(null)
   const [width, setWidth] = useState(720)
   const [selected, setSelected] = useState('')
@@ -82,7 +82,7 @@ export function ThemeMap({ data, live }: { data: ThemeSummary; live: boolean }) 
   const rows = tiles.map(tile => ({ tile, size: Math.max(minimum, tile.weight) }))
   const cells = partition(rows, { width, height, top: 0, left: 0 })
 
-  return <Panel title="지금 테마맵" actions={<span className="muted">{data.session} {live ? '12:00 관측' : '일봉 기준'}</span>}>
+  return <Panel title={title} actions={<span className="muted">{previous && '직전 거래일 · '}{data.session} {live ? '12:00 관측' : '일봉 기준'}</span>}>
     <figure ref={figure} className="market-map">
       <figcaption className="muted">
         {numeric(data.total_count)}종목 중 {numeric(data.classified_count)}종목 분류 · 면적은 종목 수와 평균 변동 폭을 반영합니다.

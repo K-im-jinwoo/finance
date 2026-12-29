@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 from stock_assistant.briefing_feeds import (
     US_FEATURED, US_INDICES, SessionPrices, clean_market_overview, clean_us_market, collect_kr_flow,
-    collect_us_market, parse_buys, parse_investors, parse_kr_index, parse_us_chart,
+    collect_sectors, collect_us_market, parse_buys, parse_investors, parse_kr_index, parse_us_chart,
 )
 from stock_assistant.daytrade import POLICY_VERSION
 from stock_assistant.daytrade.contracts import KST
@@ -59,6 +59,58 @@ def kr_fixture(url, *, query=None, form=None, timeout_seconds):
 
 
 class PublicFeedTests(unittest.TestCase):
+    def test_request_diagnostics_count_rows_per_parser_without_payloads(self):
+        def fetch(url, **kwargs):
+            form = kwargs.get("form")
+            if not form:
+                return kr_fixture(url, **kwargs)
+            key = "output"
+            if form["bld"].endswith("03901"):
+                key = "block1"
+                row = {"ISU_SRT_CD": "005930", "IDX_IND_NM": "철강"}
+            else:
+                row = kr_fixture(url, **kwargs).payload[key][0]
+            return JsonResponse(200, {key: [row, dict(row, TRD_DD="20250101"),
+                                           {"TRD_DD": "20250102", "contents": "private-body"}],
+                                      "access_token": "private-token"})
+
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02", fetch=fetch)
+            self.assertEqual(collect_sectors("2025-01-02", fetch=fetch), {"005930": "철강"})
+        for endpoint in ("MDCSTAT02202", "MDCSTAT02401", "MDCSTAT03901"):
+            records = [r for r in logs.records if getattr(r, "endpoint", None) == endpoint]
+            self.assertEqual(len(records), 2)
+            for r in records:
+                undated = int(endpoint != "MDCSTAT02202")
+                self.assertEqual((r.raw_rows, r.date_matched_rows, r.undated_rows, r.valid_rows),
+                                 (3, 2-undated, undated, 1))
+                self.assertEqual(r.http_status, 200)
+                self.assertIn("block1" if endpoint.endswith("03901") else "output", r.response_keys)
+                self.assertNotIn("private-", str(vars(r)))
+
+    def test_undated_rows_still_parse_but_only_explicit_matching_dates_are_counted(self):
+        row = {"ISU_SRT_CD": "005930", "IDX_IND_NM": "철강"}
+        response = JsonResponse(200, {"block1": [
+            row, dict(row, ISU_SRT_CD="000660", BAS_DD="20250102"),
+            dict(row, ISU_SRT_CD="000001", TRD_DD="2025/01/02"),
+            dict(row, ISU_SRT_CD="000002", BAS_DD="20250101")]})
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            sectors = collect_sectors("2025-01-02", fetch=Mock(return_value=response))
+        self.assertEqual(set(sectors), {"005930", "000660", "000001"})
+        self.assertEqual(len(logs.records), 2)
+        for r in logs.records:
+            self.assertEqual((r.raw_rows, r.date_matched_rows, r.undated_rows, r.valid_rows), (4, 2, 1, 3))
+
+    def test_request_failure_distinguishes_status_from_transport_exception(self):
+        fetch = Mock(side_effect=[JsonResponse(503, {"error": "private-body"}), TimeoutError("private-token")])
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            self.assertEqual(collect_sectors("2025-01-02", fetch=fetch), {})
+        http, transport = logs.records
+        self.assertEqual((http.endpoint, http.http_status), ("MDCSTAT03901", 503))
+        self.assertEqual(transport.exception, "TimeoutError")
+        self.assertNotEqual(http.stage, transport.stage)
+        self.assertNotIn("private-", str(logs.output))
+
     def test_us_indices_featured_and_per_request_deadline(self):
         def fetch(url, *, query, timeout_seconds):
             self.assertEqual(timeout_seconds, 5)
@@ -207,7 +259,12 @@ class FeedStorageTests(unittest.TestCase):
         for kind, symbol, field in (("briefing_us_market", "US", "us_market"),
                                     ("briefing_kr_flow", "KR", "market_overview")):
             self.assertTrue(result[field]["present"])
-            self.assertEqual(self.store.latest(kind, symbol, as_of=stamp)["payload"], result[field])
+            stored = self.store.latest(kind, symbol, as_of=stamp)["payload"]
+            if kind == "briefing_kr_flow":
+                self.assertNotIn("phase", result[field])
+                self.assertEqual(stored, dict(result[field], phase="PRE_MARKET"))
+            else:
+                self.assertEqual(stored, result[field])
         before = self.research.read_bytes()
         cached = build_market_briefing("pre-market", **self.options, as_of=stamp, live_feeds="auto")
         self.assertEqual(self.research.read_bytes(), before)
@@ -217,6 +274,53 @@ class FeedStorageTests(unittest.TestCase):
         collect_us.assert_called_once()
         collect_kr.assert_called_once()
         sectors.assert_called_once()
+
+    @patch("stock_assistant.market_briefing.collect_sectors", return_value={})
+    @patch("stock_assistant.market_briefing.collect_us_market", return_value={})
+    @patch("stock_assistant.market_briefing.collect_kr_flow")
+    def test_live_index_preserved_and_only_matching_saved_flows_fill_gaps(self, kr, us, sectors):
+        cached = collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02", fetch=kr_fixture)
+        kr.return_value = {"present": True, "as_of": NOW.isoformat(), "session": "2025-01-02",
+                           "kospi": dict(cached["kospi"], value=3131)}
+        def read():
+            with patch("stock_assistant.market_briefing.datetime", wraps=datetime) as clock:
+                clock.now.return_value = NOW
+                return build_market_briefing("pre-market", live_feeds="auto", **self.options)["market_overview"]
+
+        for override in ({"phase": "INTRADAY"}, {"session": "2024-12-30"},
+                         {"as_of": (NOW+timedelta(seconds=1)).isoformat()}):
+            self.store.put("briefing_kr_flow", "KR", {**cached, "phase": "PRE_MARKET", **override}, observed_at=NOW)
+        rejected = read()
+        for key in ("foreign_top_buys", "institution_top_buys", "dual_buys"):
+            self.assertFalse(rejected[key])
+        self.store.put("briefing_kr_flow", "KR", dict(cached, phase="PRE_MARKET"), observed_at=NOW)
+        merged = read()
+        self.assertEqual(merged["kospi"]["value"], 3131)
+        for key in ("investor_flow", "foreign_top_buys", "institution_top_buys", "dual_buys"):
+            self.assertEqual(merged[key], cached[key])
+        kr.return_value["investor_flow"] = {"kospi": {"foreign": 12345}}
+        self.assertEqual(read()["investor_flow"]["kospi"]["foreign"], 12345)
+
+    @patch("stock_assistant.market_briefing.collect_sectors", return_value={})
+    @patch("stock_assistant.market_briefing.collect_kr_flow")
+    def test_close_live_index_requires_explicit_close_phase_to_merge_1531_flow(self, kr, sectors):
+        stamp = CLOSE.replace(hour=15, minute=31)
+        kr.return_value = {"present": True, "session": "2025-01-03", "as_of": CLOSE.isoformat(),
+                           "kospi": {"as_of": stamp.replace(minute=30).isoformat(),
+                                     "value": 3131, "change_pct": 0.4}}
+        cached = {"present": True, "session": "2025-01-03", "as_of": stamp.isoformat(),
+                  "investor_flow": {"kospi": {"foreign": 123}},
+                  "foreign_top_buys": [{"symbol": "005930", "name": "예시기업", "net_buy": 123}]}
+        with patch("stock_assistant.market_briefing.datetime", wraps=datetime) as clock:
+            clock.now.return_value = CLOSE
+            for phase in (None, "INTRADAY", "CLOSE"):
+                with self.subTest(phase=phase):
+                    row = dict(cached, phase=phase) if phase else cached
+                    self.store.put("briefing_kr_flow", "KR", row, observed_at=stamp)
+                    result = build_market_briefing("close", live_feeds="auto", **self.options)["market_overview"]
+                    self.assertEqual(result["kospi"]["value"], 3131)
+                    self.assertEqual(result["investor_flow"], cached["investor_flow"] if phase == "CLOSE" else {})
+                    self.assertEqual(result["foreign_top_buys"], cached["foreign_top_buys"] if phase == "CLOSE" else [])
 
     def test_unusable_cache_cannot_hide_prior_qualified_observation(self):
         row = collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02", fetch=kr_fixture)
@@ -378,14 +482,33 @@ class FeedStorageTests(unittest.TestCase):
                                   "feed": "price", "symbol": "000001", "received_monotonic": 1,
                                   "payload": {"lastPrice": "106", "timestamp": noon.isoformat(), "currency": "KRW"}}})
             before = ledger.path.read_bytes()
-            mid = build_market_briefing("intraday", as_of=noon, daytrade_root=root, **self.options)
+            with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+                mid = build_market_briefing("intraday", as_of=noon, daytrade_root=root, **self.options)
             self.assertEqual(ledger.path.read_bytes(), before)
             self.assertEqual(mid["intraday_snapshot"]["present"], not synthetic)
             if not synthetic:
+                counts = {r.stage: r.observed_count for r in logs.records}
+                self.assertEqual((counts["read_stock"], counts["read_daytrade"]), (0, 1))
                 self.assertEqual(mid["distribution"]["equal_weight_avg_pct"], 6)
 
 
 class SnapshotContractTests(unittest.TestCase):
+    def test_missing_token_window_and_batch_mismatch_are_distinct(self):
+        quote = {"symbol": "005930", "lastPrice": "102", "currency": "KRW",
+                 "timestamp": NOW.replace(minute=30).isoformat()}
+        batch = Mock(side_effect=[JsonResponse(200, {"result": [quote]}), JsonResponse(503, {})])
+        for at, fetch, reason in ((NOW, None, "missing_token"), (CLOSE, Mock(), "outside_window"),
+                                  (NOW, batch, "symbol_set_mismatch")):
+            prices = SessionPrices("PRE_MARKET", at, {"2025-01-02": {
+                "005930": (Decimal(100), None), "000660": (Decimal(100), None)}})
+            with self.subTest(reason=reason), self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+                prices.collect(fetch, [], clock=lambda: NOW, pause=lambda _: None)
+                self.assertIn(reason, [r.reason for r in logs.records])
+                self.assertEqual(logs.records[-1].observed_count, 0)
+                self.assertEqual(prices.changes(), {})
+                if at == CLOSE:
+                    fetch.assert_not_called()
+
     def test_toss_prices_fall_back_to_completed_candle_without_backdating(self):
         data = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {"005930": (Decimal(100), None)}})
         def fetch(url, *, query, timeout_seconds):
@@ -400,7 +523,11 @@ class SnapshotContractTests(unittest.TestCase):
                 {"openPrice": str(p), "closePrice": str(p), "highPrice": str(p), "lowPrice": str(p),
                  "volume": 20, "currency": "KRW", "timestamp": NOW.replace(minute=minute).isoformat()}
                 for minute, p in ((29, 102), (30, 103), (32, 108))]}})
-        data.collect(fetch, ["005930"], clock=lambda: NOW, pause=lambda _: None)
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            data.collect(fetch, ["005930"], clock=lambda: NOW, pause=lambda _: None)
+        final = logs.records[-1]
+        self.assertEqual((final.stage, final.candle_fills, final.observed_count), ("collect", 1, 1))
+        self.assertGreater(final.outside_window, 0)
         self.assertEqual(data.changes(), {"005930": 3})
 
     def test_missing_fetcher_token_rejection_and_invalid_calendar_window(self):

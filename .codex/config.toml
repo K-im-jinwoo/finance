@@ -1,0 +1,7 @@
+# Finance interactive defaults. Herdr starts reviewers with explicit high/read-only overrides.
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+
+[features]
+fast_mode = false
+ultrafast_mode = false

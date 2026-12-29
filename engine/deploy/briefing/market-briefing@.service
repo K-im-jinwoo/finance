@@ -1,0 +1,18 @@
+[Unit]
+Description=Save Korean market briefing from local observations (%i)
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/finance-dashboard/current
+Environment=STOCK_DATABASE_PATH=/srv/stock-assistant/state/stock-assistant.sqlite3
+Environment=STOCK_UNIFIED_RESEARCH_DATABASE=/srv/stock-assistant/state/unified-research-inputs.sqlite3
+Environment=DAYTRADE_STATE_ROOT=/srv/daytrade/state
+ExecStart=/usr/bin/python3 -B /srv/finance-dashboard/current/scripts/run_market_briefing.py --phase %i
+NoNewPrivileges=true
+PrivateNetwork=true
+ProtectSystem=strict
+ReadWritePaths=/srv/stock-assistant/state
+ReadOnlyPaths=/srv/stock-assistant/state/stock-assistant.sqlite3
+UMask=0077

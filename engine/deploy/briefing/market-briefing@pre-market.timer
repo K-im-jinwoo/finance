@@ -1,0 +1,10 @@
+[Unit]
+Description=Save pre-market Korean market briefing on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul
+Persistent=true
+Unit=market-briefing@pre-market.service
+
+[Install]
+WantedBy=timers.target

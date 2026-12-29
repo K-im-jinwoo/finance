@@ -1,14 +1,54 @@
-"""Build a market briefing from existing local databases."""
+"""Batch market briefing. Historical runs and previews use saved inputs only."""
 import argparse
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+from time import time
+from urllib.request import build_opener
 
 from bootstrap import ROOT
+from shared_toss_auth import SharedTokenCache
+from toss_intraday_probe import NoRedirect, ProbeStopped
 from research_dashboard.daytrade_bridge import daytrade_state_path
 from research_dashboard.phase_b_db import DB_ERRORS, research_database_path, stock_database_path
 from stock_assistant.market_briefing import build_market_briefing, normalize_phase, publish_market_briefing
+from stock_assistant.providers.http import AuthenticationError, get_json
+from stock_assistant.providers.toss import TOSS_BASE_URL
 from stock_assistant.validation import validate_analysis_time
+
+
+def _toss_reader():
+    """Reuse the atomic, client-bound cache without locking, renewing or invalidating it."""
+    directory = os.getenv("DAYTRADE_TOKEN_CACHE") or os.getenv("STOCK_TOSS_AUTH_CACHE_DIR")
+    client_file = os.getenv("DAYTRADE_CLIENT_ID_FILE")
+    if not directory or not client_file:
+        return None
+    try:
+        client = Path(client_file)
+        if not client.is_file() or client.stat().st_size > 4096:
+            return None
+        client_id = client.read_text(encoding="utf-8").strip()
+        cache = SharedTokenCache(directory, client_id)
+        if (not client_id or cache.directory.resolve() != cache.directory or cache.path.is_symlink()
+                or not cache.path.is_file() or (os.name != "nt" and cache.directory.stat().st_mode & 0o077)):
+            return None
+        value = cache.read()
+        if not value or value["valid_until"] < time() + 90 or not value["token"].isprintable():
+            return None
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        return None
+    opener = build_opener(NoRedirect())
+
+    def fetch(url, *, query, timeout_seconds):
+        if url not in (TOSS_BASE_URL + "/api/v1/prices", TOSS_BASE_URL + "/api/v1/candles"):
+            raise ValueError("unsupported market data endpoint")
+        try:
+            return get_json(url, query=query, timeout_seconds=timeout_seconds, opener=opener.open,
+                            headers={"Authorization": "Bearer " + value["token"]})
+        except ProbeStopped:
+            raise AuthenticationError("market data redirect refused") from None
+    return fetch
 
 
 def main():
@@ -17,6 +57,10 @@ def main():
     parser.add_argument("--phase", required=True, help="pre-market, intraday or close")
     parser.add_argument("--as-of", help="ISO 8601 timestamp with UTC offset")
     parser.add_argument("--ai-mode", choices=("auto", "hermes", "off"), default="auto")
+    parser.add_argument("--news-mode", choices=("auto", "off"), default="off",
+                        help="opt in to one budgeted Naver batch for current publications")
+    parser.add_argument("--live-feeds", choices=("auto", "off"), default="off",
+                        help="collect optional market feeds for current publications only")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
@@ -31,7 +75,10 @@ def main():
             if not path.is_file():
                 parser.exit(1, f"Missing {name} database. Check --root and the configured database paths.\n")
         run = build_market_briefing if args.dry_run else publish_market_briefing
+        mode = args.live_feeds if not args.dry_run and cutoff is None else "off"
         result = run(phase, stock_db=stock, research_db=research, as_of=cutoff, ai_mode=args.ai_mode,
+                     live_feeds=mode, toss_fetch=_toss_reader() if mode == "auto" else None,
+                     fetch_live_news=args.news_mode == "auto" and not args.dry_run and cutoff is None,
                      daytrade_root=daytrade_state_path(args.root))
         print(json.dumps(result, ensure_ascii=True))
     except DB_ERRORS + (ArithmeticError,) as exc:

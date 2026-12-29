@@ -1,7 +1,9 @@
 ﻿import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PollProvider } from '../api/client'
 import { MarketBriefings } from '../components/MarketBriefings'
+import { ThemeMap } from '../components/ThemeMap'
 import Market from '../pages/Market'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
@@ -37,6 +39,166 @@ it('keeps the market link available without records', async () => {
   mount(MarketBriefings, { present: false })
   expect(await screen.findByText('저장된 브리핑이 없습니다.')).toBeTruthy()
   expect(screen.getByRole('link').getAttribute('href')).toBe('/market')
+})
+
+it('groups by KST day, sorts phases and shows the saved evidence in phase layouts', async () => {
+  const close = {
+    ...latest, highlights: ['시장 요약', '대표 종목', '오늘 이슈'],
+    issues: [{ title: '산업', detail: '배경', stocks: [{ ...stock, description: '테스트 장비 제조' }] }],
+    distribution: { present: true, session: '2026-12-28', up: 3, flat: 1, down: 3, equal_weight_avg_pct: 0.1,
+      buckets: ['+10% 이상', '+5~10%', '0~5%', '보합', '0~-5%', '-5~-10%', '-10% 이하'].map(label => ({ label, count: 1 })) },
+    upper_limits: { present: true, count: 1, session: '2026-12-28', leaders: [{ ...stock, reason: '공급계약 발표' }], others: [] },
+    news_keywords: [{ keyword: '장비', summary: '업계 소식' }],
+    disclosures_news: [{ ...stock, kind: 'DISCLOSURE', title: '증권 공시' }],
+    issue_followup: [{ ...stock, prev_pct: 1.2, current_pct: 5.2 }],
+    schedule: [{ date: '2026-12-29', label: '휴장', kind: 'HOLIDAY' }],
+  }
+  const morning = { ...close, id: 'morning', phase: 'PRE_MARKET', as_of: '2026-12-27T23:35:00Z' }
+  const noon = { ...close, id: 'noon', phase: 'INTRADAY', as_of: '2026-12-28T03:00:00Z' }
+  mount(Market, { present: true, history: [close, morning, noon, old] })
+  expect(await screen.findByText('한눈에 보기')).toBeTruthy()
+  const day = within(screen.getByRole('group', { name: '2026-12-28' }))
+  expect(day.getAllByRole('button').map(button => button.querySelector('strong')?.textContent)).toEqual(['장마감', '장중', '장전'])
+  for (const label of ['등락률 분포', '오늘의 상한가', '공급계약 발표', '테스트 장비 제조', '지금 뉴스 키워드 TOP 4',
+    '오늘 나온 공시·뉴스', '아침에 본 이슈, 지금은', '내일부터 일정', '휴장', '내일 볼 것']) expect(screen.getByText(label)).toBeTruthy()
+  expect(screen.getByText('+0.1%')).toBeTruthy()
+  fireEvent.click(day.getByRole('button', { name: /장전/ }))
+  expect(screen.getByText('오늘 체크할 것')).toBeTruthy()
+  expect(screen.queryByText('아침에 본 이슈, 지금은')).toBeNull()
+  fireEvent.click(day.getByRole('button', { name: /장중/ }))
+  expect(screen.getByText('마감까지 볼 것')).toBeTruthy()
+})
+
+it('keeps overseas, Korean flows, partial evidence and dual buys in their own sessions', async () => {
+  const market_overview = {
+    present: true, as_of: latest.as_of, session: '2026-12-28',
+    kospi: { value: 2456.7, change_pct: 0.7, equal_avg_pct: -0.6, as_of: '2026-12-28T06:30:00Z' },
+    kosdaq: { value: 754, change_pct: 1.1, equal_avg_pct: null },
+    investor_flow: { kospi: { foreign: 100000000, institution: -100000000, retail: 0 } },
+    foreign_top_buys: [{ ...stock, name: '외국인집중', net_buy: 10000000 }],
+    institution_top_buys: [{ ...stock, name: '기관집중', net_buy: 10000000 }],
+    dual_buys: [{ ...stock, name: '동반매수', net_buy: 20000000 }],
+  }
+  const us_market = { present: true, as_of: '2026-12-28T21:00:00Z', summary: '미국장',
+    indices: [{ code: '^GSPC', name: 'S&P500', value: 5600, change_pct: 1.1 }],
+    featured: [{ symbol: 'AMD', name: 'AMD', change_pct: -1.1 }] }
+  const morning = { ...latest, id: 'newer', phase: 'PRE_MARKET', as_of: '2026-12-28T23:35:00Z', us_market, market_overview }
+  const close = { ...latest, market_overview }
+  const noon = { ...latest, phase: 'INTRADAY', market_overview }
+  mount(Market, { present: true, history: [morning], briefings: { CLOSE: close, INTRADAY: noon } })
+  expect(await screen.findByText('간밤 미국장')).toBeTruthy()
+  expect(screen.getByText('15:30 KST 시세')).toBeTruthy()
+  for (const label of ['어제 국장', '2,456.7', '-0.6%', '외국인집중', '기관집중', 'S&P500', 'AMD']) {
+    expect(screen.getByText(label)).toBeTruthy()
+  }
+  const table = within(screen.getByRole('table', { name: '투자자별 순매수' }))
+  expect(table.getByText('-1억 원').closest('.pnl-down')).toBeTruthy()
+  expect(table.getByText('0원')).toBeTruthy()
+  expect(screen.queryByText('동반매수')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '장중' }))
+  expect(screen.getByText('지금 시장')).toBeTruthy()
+  expect(screen.queryByText('간밤 미국장')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '장마감' }))
+  expect(screen.getByText('오늘 시장')).toBeTruthy()
+  expect(screen.getByText('동반매수')).toBeTruthy()
+})
+
+it('distinguishes premarket, noon comparisons and after-hours changes from daily returns', async () => {
+  const snapshot = {
+    present: true, count: 5, universe_count: 10, up_count: 3, down_count: 2, base_session: '2026-12-24',
+    as_of: '2026-12-27T23:30:00Z', first_quote_at: '2026-12-27T23:29:00Z', last_quote_at: '2026-12-27T23:30:00Z',
+    leaders: [{ ...stock, theme: '장비' }],
+  }
+  const pre = { ...latest, phase: 'PRE_MARKET', as_of: '2026-12-27T23:35:00Z', pre_market: snapshot }
+  const noon = { ...latest, phase: 'INTRADAY', as_of: '2026-12-28T03:00:00Z',
+    intraday_snapshot: { ...snapshot, as_of: '2026-12-28T03:00:00Z' },
+    issue_followup: [{ ...stock, prev_pct: 5.2, current_pct: 2, prev_as_of: snapshot.as_of }] }
+  const close = { ...latest, as_of: '2026-12-28T09:10:00Z', after_hours: {
+    ...snapshot, as_of: '2026-12-28T09:00:00Z', base_session: '2026-12-28',
+    leaders: [{ ...stock, change_pct: 1.3, reason: '이유가 될 뉴스가 안 보여요' }],
+  } }
+  mount(Market, { present: true, briefings: { PRE_MARKET: pre, INTRADAY: noon, CLOSE: close } })
+  expect(await screen.findByText('시간외에서 오른 종목')).toBeTruthy()
+  expect(screen.getByText('18:00 KST 기준')).toBeTruthy()
+  expect(screen.getByText('이유가 될 뉴스가 안 보여요')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '장전' }))
+  expect(screen.getByText('지금 프리마켓')).toBeTruthy()
+  expect(screen.getByText('10종목 중 5종목 관측')).toBeTruthy()
+  expect(screen.queryByText('시간외에서 오른 종목')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '장중' }))
+  expect(screen.getByText('08:30 → 지금')).toBeTruthy()
+  expect(screen.getByText('-3.2%p').closest('.pnl-down')).toBeTruthy()
+})
+
+const themeRows = Array.from({ length: 16 }, (_, i) => ({
+  theme: '분류' + i, avg_change_pct: i % 2 ? -i : i + 0.5, weight: 16 - i,
+  count: 16 - i, leader_name: '대표기업' + i, leader_symbol: String(i).padStart(6, '0'),
+}))
+const themeSummary = {
+  present: true, session: '2026-12-28', classified_count: 136, total_count: 150,
+  strong_themes: [themeRows[0]], weak_themes: [themeRows[1]], theme_map: themeRows,
+}
+
+it('shows premarket themes even without a public feed and filters listing dates by phase', async () => {
+  const schedule = [
+    { date: '2026-12-28', kind: 'IPO', label: '테스트 공모 청약' },
+    { date: '2026-12-29', kind: 'LISTING', label: '테스트 상장' },
+  ]
+  const pre = { ...latest, phase: 'PRE_MARKET', theme_summary: themeSummary, schedule }
+  const noon = { ...latest, phase: 'INTRADAY', theme_summary: themeSummary,
+    issues: [{ title: '관련 기업', stocks: [{ ...stock, relationship: '동반 상승', description: '장비 생산' }] }] }
+  mount(Market, { present: true, briefings: { PRE_MARKET: pre, INTRADAY: noon, CLOSE: { ...latest, schedule } } })
+  expect(await screen.findByText('강한 테마')).toBeTruthy()
+  expect(screen.getByText('약한 테마')).toBeTruthy()
+  expect(screen.getByText('IPO')).toBeTruthy()
+  expect(screen.queryByText('신규상장')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '장중' }))
+  expect(screen.getByText('지금 테마맵')).toBeTruthy()
+  expect(screen.getByText('동반 상승')).toBeTruthy()
+  expect(screen.getByText('장비 생산')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '장마감' }))
+  expect(screen.queryByText('IPO')).toBeNull()
+  expect(screen.getByText('신규상장')).toBeTruthy()
+  expect(screen.getByText('테스트 상장')).toBeTruthy()
+})
+
+it('partitions 16 non-overlapping areas and exposes the full leader on hover and keyboard focus', () => {
+  let resize: (entries: { contentRect: { width: number } }[]) => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: typeof resize) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  render(<ThemeMap data={themeSummary} live />)
+  const group = screen.getByRole('group', { name: '테마별 평균 등락률' })
+  const tiles = within(group).getAllByRole('button')
+  expect(tiles).toHaveLength(16)
+  for (const width of [200, 254, 280, 324, 662, 720, 1180]) {
+    act(() => resize([{ contentRect: { width } }]))
+    const bounds = tiles.map(tile => ({
+      x: parseFloat(tile.style.left) * width / 100, y: parseFloat(tile.style.top),
+      w: parseFloat(tile.style.width) * width / 100, h: parseFloat(tile.style.height),
+    }))
+    expect(bounds.reduce((total, b) => total + b.w * b.h, 0)).toBeCloseTo(width * parseFloat(group.style.height), 1)
+    expect(bounds[0].w * bounds[0].h).toBeGreaterThan(bounds[15].w * bounds[15].h)
+    for (const [i, a] of bounds.entries()) {
+      expect(a.w).toBeGreaterThanOrEqual(89.99)
+      expect(a.h).toBeGreaterThanOrEqual(63.99)
+      for (const b of bounds.slice(i + 1)) {
+        expect(a.x + a.w <= b.x + 0.01 || b.x + b.w <= a.x + 0.01 ||
+          a.y + a.h <= b.y + 0.01 || b.y + b.h <= a.y + 0.01).toBe(true)
+      }
+    }
+  }
+  expect(tiles[0].classList.contains('tile-up')).toBe(true)
+  expect(tiles[1].classList.contains('tile-down')).toBe(true)
+  fireEvent.mouseEnter(tiles[1])
+  expect(within(screen.getByRole('status')).getByText('대표기업1')).toBeTruthy()
+  fireEvent.mouseLeave(group)
+  act(() => tiles[15].focus())
+  expect(tiles[15].getAttribute('aria-pressed')).toBe('true')
+  expect(within(screen.getByRole('status')).getByText('000015')).toBeTruthy()
+  expect(tiles[15].getAttribute('aria-label')).toContain('-15%')
 })
 
 it('switches rankings, phases and older records of the same phase', async () => {

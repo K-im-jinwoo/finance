@@ -69,8 +69,13 @@ class BriefingBatchTests(unittest.TestCase):
             self.assertEqual(datetime.fromisoformat(result["observed_at"]), stamp)
             expected[phase] = {"summary": result["summary"].strip(), "as_of": stamp.isoformat(),
                                "observed_at": stamp.isoformat()}
-            for key in ("headline", "issues", "checkpoints", "movers", "generator"):
+            for key in ("headline", "issues", "checkpoints", "movers", "generator", "highlights",
+                        "distribution", "upper_limits", "news_keywords", "disclosures_news", "schedule", "issue_followup",
+                        "us_market", "market_overview", "theme_summary"):
                 expected[phase][key] = result[key]
+            snapshot = {"PRE_MARKET": "pre_market", "INTRADAY": "intraday_snapshot", "CLOSE": "after_hours"}[phase]
+            self.assertEqual(result[snapshot], {"present": False})
+            expected[phase][snapshot] = result[snapshot]
         before = self.research.read_bytes()
         with patch("subprocess.Popen", side_effect=AssertionError("unexpected AI")):
             response = market_briefings(self.root)
@@ -123,6 +128,114 @@ class BriefingBatchTests(unittest.TestCase):
         self.assertEqual(items["PRE_MARKET"]["as_of"], "2025-01-01T23:40:00+00:00")
         self.assertEqual(self.stock.read_bytes(), stock_before)
 
+    def test_historical_preview_disables_optional_feeds_and_news(self):
+        before = self.research.read_bytes()
+        preview = self.run_cli("--dry-run", "--live-feeds", "auto", "--news-mode", "auto")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        result = json.loads(preview.stdout)
+        self.assertEqual(result["us_market"], {"present": False})
+        self.assertEqual(result["pre_market"], {"present": False})
+        self.assertEqual(self.research.read_bytes(), before)
+
+    def test_batch_cache_reader_only_uses_read_only_price_routes_and_never_refreshes(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        with patch.object(sys, "path", [str(scripts), *sys.path]):
+            import run_market_briefing as batch
+        with patch.dict(os.environ, {"DAYTRADE_CLIENT_ID_FILE": "", "DAYTRADE_TOKEN_CACHE": ""}), \
+                patch.object(batch, "SharedTokenCache") as cache_type, patch.object(batch, "Path") as client, \
+                patch.object(batch, "build_opener"), patch.object(batch, "get_json") as fetch, \
+                patch.object(batch, "time", return_value=1000):
+            self.assertIsNone(batch._toss_reader())
+            cache_type.assert_not_called()
+            os.environ.update(DAYTRADE_CLIENT_ID_FILE="mock-client", DAYTRADE_TOKEN_CACHE="mock-cache")
+            client.return_value.stat.return_value.st_size = 8
+            client.return_value.read_text.return_value = "fixture"
+            cache = cache_type.return_value
+            cache.directory.resolve.return_value = cache.directory
+            cache.directory.stat.return_value.st_mode = 0o700
+            cache.path.is_symlink.return_value = False
+            for value in (None, {"token": "fixture", "valid_until": 1010}):
+                cache.read.return_value = value
+                self.assertIsNone(batch._toss_reader())
+            cache.read.return_value = {"token": "fixture", "valid_until": 2000}
+            reader = batch._toss_reader()
+            fetch.assert_not_called()
+            for path in ("prices", "candles"):
+                reader(batch.TOSS_BASE_URL + "/api/v1/" + path, query={}, timeout_seconds=5)
+            with self.assertRaises(ValueError):
+                reader(batch.TOSS_BASE_URL + "/api/v1/unsupported", query={}, timeout_seconds=5)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(cache.read.call_count, 3)
+            cache.get.assert_not_called()
+            cache.write.assert_not_called()
+            cache.locked.assert_not_called()
+            cache.invalidate.assert_not_called()
+
+    def test_saved_optional_sections_reject_future_dates_and_out_of_session_followup(self):
+        store = ResearchData(self.research, source_database=self.stock)
+        at = datetime.fromisoformat("2025-01-03T12:00:00+09:00")
+        morning = at.replace(hour=8, minute=30)
+        stock = {"name": "시각테스트", "symbol": "000001"}
+        record = {"contract": "MARKET_BRIEFING_V1", "phase": "INTRADAY", "summary": "본래 요약",
+                  "as_of": at.isoformat(),
+                  "intraday_snapshot": {"present": True, "base_session": "2025-01-03", "as_of": at.isoformat(),
+                                        "first_quote_at": at.isoformat(), "last_quote_at": at.isoformat(),
+                                        "count": 1, "universe_count": 1, "up_count": 1, "down_count": 0},
+                  "upper_limits": {"present": True, "session": "2025-01-04", "count": 1},
+                  "issue_followup": [dict(stock, prev_as_of=t.isoformat(), prev_pct=1, current_pct=2)
+                                     for t in (at, morning-timedelta(days=1), morning)],
+                  "disclosures_news": [dict(stock, title="시각 확인", kind="NEWS", published_at=t.isoformat())
+                                       for t in (at+timedelta(seconds=1), at-timedelta(days=1), at)]}
+        store.put("market_briefing", "ALL", record, observed_at=at)
+        result = market_briefings(self.root)["briefings"]["INTRADAY"]
+        self.assertEqual(result["summary"], "본래 요약")
+        self.assertFalse(result["intraday_snapshot"]["present"])
+        self.assertFalse(result["upper_limits"]["present"])
+        self.assertEqual([r["prev_as_of"] for r in result["issue_followup"]], [morning.isoformat()])
+        self.assertEqual([r["published_at"] for r in result["disclosures_news"]], [at.isoformat()])
+
+    def test_cached_close_does_not_relabel_noon_index_as_closing_price(self):
+        store = ResearchData(self.research, source_database=self.stock)
+        at = datetime.fromisoformat("2025-01-03T18:10:00+09:00")
+        store.put("market_briefing", "ALL", {
+            "contract": "MARKET_BRIEFING_V1", "phase": "CLOSE", "summary": "마감", "as_of": at.isoformat(),
+            "market_overview": {"present": True, "session": "2025-01-03", "as_of": at.isoformat(),
+                                "kospi": {"value": 2500, "change_pct": 1, "as_of": "2025-01-03T12:00:00+09:00"},
+                                "kosdaq": {"value": 710, "change_pct": 2, "as_of": "2025-01-03T15:30:00+09:00"}},
+        }, observed_at=at)
+        before = self.research.read_bytes()
+        result = market_briefings(self.root)["briefings"]["CLOSE"]["market_overview"]
+        self.assertNotIn("kospi", result)
+        self.assertEqual(result["kosdaq"]["value"], 710)
+        self.assertEqual(before, self.research.read_bytes())
+
+    def test_saved_snapshots_filter_untrusted_fields_and_off_session_times(self):
+        db = ResearchData(self.research, source_database=self.stock)
+        stamp = datetime.fromisoformat("2025-01-02T08:35:00+09:00")
+        target = stamp - timedelta(minutes=5)
+        section = {"present": True, "count": 5, "universe_count": 20, "base_session": "2024-12-30",
+                   "as_of": target.isoformat(), "first_quote_at": target.isoformat(), "last_quote_at": target.isoformat(),
+                   "up_count": 3, "down_count": 2, "summary": "세 종목 상승", "private": "forbidden",
+                   "leaders": [{"symbol": "005930", "name": "예시", "change_pct": 1, "theme": "반도체", "private": "a"}]}
+        record = {"contract": "MARKET_BRIEFING_V1", "phase": "PRE_MARKET", "summary": "프리마켓",
+                  "as_of": stamp.isoformat(), "pre_market": section,
+                  "us_market": {"as_of": (target - timedelta(hours=2)).isoformat(), "present": True,
+                                "indices": [{"code": "^SOX", "value": 1200, "change_pct": -0.5, "private": True}]},
+                  "market_overview": {"as_of": stamp.isoformat(), "session": "2024-12-30", "present": True,
+                                      "investor_flow": {"kospi": {"foreign": 10, "private": "x"}}}}
+        db.put("market_briefing", "ALL", record, observed_at=stamp)
+        previous = self.research.read_bytes()
+        with patch("socket.socket.connect", side_effect=AssertionError("network on GET")):
+            result = market_briefings(self.root)["briefings"]["PRE_MARKET"]
+        self.assertEqual(self.research.read_bytes(), previous)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["pre_market"]["leaders"][0]["theme"], "반도체")
+        self.assertEqual(result["us_market"]["indices"][0]["value"], 1200)
+        self.assertEqual(result["market_overview"]["investor_flow"]["kospi"], {"foreign": 10})
+        section["last_quote_at"] = stamp.isoformat()
+        db.put("market_briefing", "ALL", record, observed_at=stamp + timedelta(seconds=1))
+        self.assertEqual(market_briefings(self.root)["briefings"]["PRE_MARKET"]["pre_market"], {"present": False})
+
     def test_cli_extreme_turnover_is_handled_without_traceback(self):
         observed = "2024-12-30T07:00:00+00:00"
         raw = json.dumps({"close": "1e999999", "volume": 10, "observed_at": observed})
@@ -173,6 +286,35 @@ class BriefingBatchTests(unittest.TestCase):
         self.assertEqual(item["issues"], [])
         self.assertEqual(item["movers"]["gainers"], [])
 
+    def test_optional_sections_are_sanitized_without_exposing_raw_inputs(self):
+        db = ResearchData(self.research, source_database=self.stock)
+        stamp = datetime(2025, 1, 2, tzinfo=timezone.utc)
+        identifier = db.put("market_briefing", "ALL", {"fixture": True}, observed_at=stamp)
+        stock = {"symbol": "000001", "name": "회사", "description": "\udfff", "private": True}
+        record = {"contract": "MARKET_BRIEFING_V1", "phase": "INTRADAY", "summary": "요약", "as_of": stamp.isoformat(),
+                  "highlights": ["시장", "\ud800", "주도주"], "distribution": {"present": True, "buckets": [None]},
+                  "upper_limits": {"present": True, "session": "2025-01-02", "count": 1, "leaders": [stock]},
+                  "disclosures_news": [dict(stock, kind="NEWS", title="소식", change_pct=float("nan"))],
+                  "news_keywords": [{"keyword": "시험", "summary": "\udfff"}],
+                  "schedule": [{"kind": "HOLIDAY", "date": "not a date", "label": "휴장"}],
+                  "issue_followup": [dict(stock, prev_pct=10**500, current_pct=1.5)],
+                  "issues": [{"title": str(i), "detail": "근거", "stocks": [stock]} for i in range(5)]}
+        with closing(sqlite3.connect(self.research)) as conn, conn:
+            conn.execute("UPDATE research_inputs SET payload_json=? WHERE input_id=?", (json.dumps(record), identifier))
+        before = self.research.read_bytes()
+        with patch("subprocess.Popen", side_effect=AssertionError("AI on GET")), \
+                patch("socket.socket.connect", side_effect=AssertionError("network on GET")):
+            item = market_briefings(self.root)["briefings"]["INTRADAY"]
+        self.assertEqual(self.research.read_bytes(), before)
+        self.assertNotIn(b"private", json.dumps(item, ensure_ascii=False, allow_nan=False).encode())
+        self.assertEqual(item["highlights"], ["시장", "주도주"])
+        self.assertEqual(item["distribution"], {"present": False})
+        self.assertEqual(len(item["issues"]), 5)
+        self.assertEqual(item["news_keywords"], [])
+        self.assertEqual(item["schedule"], [])
+        self.assertIsNone(item["issue_followup"][0]["prev_pct"])
+        self.assertIsNone(item["disclosures_news"][0]["change_pct"])
+
     def test_latest_and_history_share_microsecond_and_rowid_order(self):
         db = ResearchData(self.research, source_database=self.stock)
         stamp = datetime(2025, 1, 2, tzinfo=timezone.utc)
@@ -182,3 +324,26 @@ class BriefingBatchTests(unittest.TestCase):
         result = market_briefings(self.root)
         self.assertEqual([row["summary"] for row in result["history"]], ["second", "first", "older"])
         self.assertEqual(result["briefings"]["CLOSE"]["summary"], result["history"][0]["summary"])
+
+    def test_theme_and_schedule_contract_strips_nonfinite_surrogates_and_private_fields(self):
+        store = ResearchData(self.research, source_database=self.stock)
+        stamp = datetime(2025, 1, 3, 3, tzinfo=timezone.utc)
+        ref = store.put("market_briefing", "ALL", {"fixture": True}, observed_at=stamp)
+        tile = {"theme": "전력기기", "avg_change_pct": 2, "leader_symbol": "123456", "leader_name": "예시",
+                "count": 2, "weight": 2.4}
+        record = {"contract": "MARKET_BRIEFING_V1", "phase": "INTRADAY", "as_of": stamp.isoformat(), "summary": "시황",
+                  "theme_summary": {"present": True, "session": "2025-01-03", "total_count": 100,
+                                    "classified_count": 50, "strong_themes": [tile], "weak_themes": [tile],
+                                    "theme_map": [dict(tile, private="hidden"), dict(tile, theme="\ud800"),
+                                                  dict(tile, theme="무효", weight=float("inf")),
+                                                  dict(tile, theme="무효2", avg_change_pct=float("nan"))]},
+                  "schedule": [{"date": "2025-01-03", "kind": "IPO", "label": "청약", "private": True},
+                               {"date": "2025-01-06", "kind": "LISTING", "label": "신규기업"},
+                               {"date": "2025-01-04", "kind": "IPO", "label": "\udfff"}]}
+        with closing(sqlite3.connect(self.research)) as db, db:
+            db.execute("UPDATE research_inputs SET payload_json=? WHERE input_id=?", (json.dumps(record), ref))
+        result = market_briefings(self.root)["history"][0]
+        self.assertEqual(result["theme_summary"]["theme_map"], [tile])
+        self.assertEqual(result["theme_summary"]["weak_themes"], [])
+        self.assertEqual([row["label"] for row in result["schedule"]], ["청약", "신규기업"])
+        self.assertNotIn(b"private", json.dumps(result, allow_nan=False, ensure_ascii=False).encode())

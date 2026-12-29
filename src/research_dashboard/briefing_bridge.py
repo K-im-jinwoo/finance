@@ -1,7 +1,11 @@
 """Read saved AI commentary from research_inputs. No generation or refresh on GET."""
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import math
+
+from stock_assistant.briefing_feeds import SNAPSHOTS, clean_market_overview, clean_us_market
+from stock_assistant.daytrade.contracts import KST
+from stock_assistant.identifiers import is_korean_security_symbol
 
 from .phase_b_db import DB_ERRORS, _research_database, absent, instant, research_database_path
 
@@ -16,24 +20,173 @@ def _utf8(value):
         return False
 
 
-def _stocks(rows):
+def _finite(value):
+    if type(value) in (int, float):
+        try:
+            if math.isfinite(value):
+                return value
+        except OverflowError:
+            pass
+    return None
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 10**8 else None
+
+
+def _date(value):
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return value
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _today_timestamp(value, cutoff, *, morning=False):
+    try:
+        local = instant(value).astimezone(KST)
+        if local > cutoff or local.date() != cutoff.astimezone(KST).date():
+            return False
+        return not morning or local.time() == time(8, 30)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _rows(rows, limit, text, *, required=(), numbers=()):
+    """Allowlist fields at each level. Never return provider or model objects verbatim."""
     result = []
     for row in rows if isinstance(rows, list) else ():
-        if not isinstance(row, dict) or not all(_utf8(row.get(k)) for k in ("symbol", "name")):
+        if not isinstance(row, dict):
             continue
-        stock = {"symbol": row["symbol"][:12], "name": row["name"][:64]}
-        for key in ("change_pct", "turnover"):
+        if any(k in row and (not _utf8(row[k]) or len(row[k]) > text[k])
+               for k in ("date", "time", "published_at", "prev_as_of") if k in text):
+            continue
+        item = {k: row[k][:length] for k, length in text.items() if _utf8(row.get(k))}
+        for key in numbers:
             if key in row:
-                value = row[key]
-                stock[key] = value if type(value) in (int, float) and math.isfinite(value) else None
-        result.append(stock)
-        if len(result) == 5:
+                item[key] = _finite(row[key])
+        if any(item.get(k) in (None, "") for k in required):
+            continue
+        result.append(item)
+        if len(result) == limit:
             break
     return result
 
 
+def _stocks(rows, limit=5):
+    return _rows(rows, limit, {"symbol": 12, "name": 64, "description": 100, "reason": 200, "theme": 80,
+                               "relationship": 16},
+                 required=("symbol", "name"), numbers=("change_pct", "turnover"))
+
+
+def _distribution(row, day):
+    missing = {"present": False}
+    if row.get("present") is not True or not _date(row.get("session")) or row["session"] > day:
+        return missing
+    buckets = _rows(row.get("buckets"), 7, {"label": 16}, required=("label", "count"), numbers=("count",))
+    if len(buckets) != 7 or any(_count(item["count"]) is None for item in buckets):
+        return missing
+    counts = [item["count"] for item in buckets]
+    totals = [sum(counts[:3]), counts[3], sum(counts[4:])]
+    if not sum(counts) or totals != [_count(row.get(k)) for k in ("up", "flat", "down")]:
+        return missing
+    return {"present": True, "session": row["session"], "buckets": buckets,
+            "up": totals[0], "flat": totals[1], "down": totals[2],
+            "equal_weight_avg_pct": _finite(row.get("equal_weight_avg_pct"))}
+
+
+def _upper_limits(row, day):
+    if (row.get("present") is not True or _count(row.get("count")) is None
+            or not _date(row.get("session")) or row["session"] > day):
+        return {"present": False}
+    others = row.get("others")
+    return {"present": True, "session": row["session"], "count": row["count"],
+            "leaders": _stocks(row.get("leaders"), 3),
+            "others": [name[:64] for name in others[:500] if _utf8(name)] if isinstance(others, list) else []}
+
+
+def _themes(section, cutoff):
+    session = _date(section.get("session"))
+    classified, total = _count(section.get("classified_count")), _count(section.get("total_count"))
+    if (section.get("present") is not True or not session or session > cutoff.astimezone(KST).date().isoformat()
+            or not classified or not total or classified > total):
+        return {"present": False}
+    result = {"present": True, "session": session, "classified_count": classified, "total_count": total}
+    for key, limit in (("strong_themes", 3), ("weak_themes", 2), ("theme_map", 16)):
+        tiles = {}
+        rows = _rows(section.get(key), limit, {"theme": 40, "leader_symbol": 12, "leader_name": 64},
+                     required=("theme", "leader_symbol", "leader_name", "avg_change_pct", "weight", "count"),
+                     numbers=("avg_change_pct", "weight", "count"))
+        for tile in rows:
+            if (not _count(tile["count"]) or tile["count"] > classified or not 0 < tile["weight"] <= 10**9
+                    or not is_korean_security_symbol(tile["leader_symbol"])
+                    or (key == "strong_themes" and tile["avg_change_pct"] <= 0)
+                    or (key == "weak_themes" and tile["avg_change_pct"] >= 0)):
+                continue
+            tiles.setdefault(tile["theme"], tile)
+        result[key] = list(tiles.values())
+    return result if result["theme_map"] else {"present": False}
+
+
+def _schedule(rows):
+    events = []
+    for item in _rows(rows, 32, {"date": 10, "time": 5, "kind": 16, "label": 120},
+                      required=("date", "kind", "label")):
+        if not _date(item["date"]) or item["kind"] not in ("OPEN", "HOLIDAY", "IPO", "LISTING"):
+            continue
+        if "time" in item:
+            try:
+                if time.fromisoformat(item["time"]).strftime("%H:%M") != item["time"]:
+                    continue
+            except ValueError:
+                continue
+        events.append(item)
+    return events
+
+
+def _snapshot(section, cutoff, hour, minute):
+    missing = {"present": False}
+    if section.get("present") is not True:
+        return missing
+    target = cutoff.astimezone(KST).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    try:
+        if not _utf8(section.get("as_of")) or instant(section["as_of"]) != target or target > cutoff:
+            return missing
+        first = instant(section["first_quote_at"])
+        last = instant(section["last_quote_at"])
+        if not target - timedelta(minutes=5) <= first <= last <= target:
+            return missing
+        base = date.fromisoformat(section["base_session"])
+        age = (target.date() - base).days
+        if not (age == 0 if hour == 18 else 1 <= age <= 7):
+            return missing
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return missing
+    counts = {key: _count(section.get(key)) for key in ("up_count", "down_count", "count", "universe_count")}
+    if (None in counts.values() or not counts["count"] or counts["count"] > counts["universe_count"]
+            or counts["up_count"] + counts["down_count"] > counts["count"]):
+        return missing
+    return {"present": True, "as_of": section["as_of"], "base_session": base.isoformat(),
+            "first_quote_at": first.isoformat(), "last_quote_at": last.isoformat(), **counts,
+            "summary": section["summary"][:240] if _utf8(section.get("summary")) else "",
+            "leaders": [stock for stock in _stocks(section.get("leaders"), 3) if (stock.get("change_pct") or 0) > 0]}
+
+
 def _details(record):
     fields = {}
+    cutoff = instant(record["as_of"])
+    day = cutoff.astimezone(KST).date().isoformat()
+    if isinstance(record.get("us_market"), dict):
+        fields["us_market"] = clean_us_market(record["us_market"], cutoff)
+    if isinstance(record.get("market_overview"), dict):
+        fields["market_overview"] = clean_market_overview(record["market_overview"], cutoff,
+                                                        closing=record["phase"] == "CLOSE")
+    if isinstance(record.get("theme_summary"), dict):
+        fields["theme_summary"] = _themes(record["theme_summary"], cutoff)
+    section, hour, minute = SNAPSHOTS[record["phase"]]
+    if isinstance(record.get(section), dict):
+        fields[section] = _snapshot(record[section], cutoff, hour, minute)
     headline = record.get("headline")
     if _utf8(headline) and headline.strip():
         fields["headline"] = headline.strip()[:160]
@@ -42,11 +195,36 @@ def _details(record):
     if isinstance(record.get("issues"), list):
         fields["issues"] = [
             {"title": item["title"][:300], "detail": item["detail"][:1000], "stocks": _stocks(item.get("stocks"))}
-            for item in record["issues"][:3] if isinstance(item, dict)
+            for item in record["issues"][:5] if isinstance(item, dict)
             and all(_utf8(item.get(k)) for k in ("title", "detail"))
         ]
     if isinstance(record.get("checkpoints"), list):
         fields["checkpoints"] = [c[:500] for c in record["checkpoints"][:4] if _utf8(c)]
+    if isinstance(record.get("highlights"), list):
+        fields["highlights"] = [line[:240] for line in record["highlights"][:3] if _utf8(line) and line.strip()]
+    if isinstance(record.get("distribution"), dict):
+        fields["distribution"] = _distribution(record["distribution"], day)
+    if isinstance(record.get("upper_limits"), dict):
+        fields["upper_limits"] = _upper_limits(record["upper_limits"], day)
+    if isinstance(record.get("news_keywords"), list):
+        fields["news_keywords"] = _rows(record["news_keywords"], 4, {"keyword": 40, "summary": 300, "symbol": 12},
+                                        required=("keyword", "summary"))
+    if isinstance(record.get("disclosures_news"), list):
+        items = _rows(record["disclosures_news"], 5, {"kind": 16, "symbol": 12, "name": 64, "title": 200,
+                      "summary": 300, "published_at": 40}, required=("kind", "name", "title"), numbers=("change_pct",))
+        fields["disclosures_news"] = [
+            row for row in items if row["kind"] in ("DISCLOSURE", "NEWS")
+            and ("published_at" not in row or _today_timestamp(row["published_at"], cutoff))
+        ]
+    if isinstance(record.get("issue_followup"), list):
+        items = _rows(record["issue_followup"], 5, {"theme": 80, "symbol": 12, "name": 64, "prev_as_of": 40},
+                      required=("symbol", "name"), numbers=("prev_pct", "current_pct"))
+        fields["issue_followup"] = [
+            row for row in items if is_korean_security_symbol(row["symbol"])
+            and ("prev_as_of" not in row or _today_timestamp(row["prev_as_of"], cutoff, morning=True))
+        ]
+    if isinstance(record.get("schedule"), list):
+        fields["schedule"] = _schedule(record["schedule"])
     movers = record.get("movers")
     if isinstance(movers, dict):
         fields["movers"] = {key: _stocks(movers.get(key)) for key in ("gainers", "losers", "turnover")}

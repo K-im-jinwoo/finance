@@ -3,6 +3,7 @@ Description=Save intraday Korean market briefing on weekdays
 
 [Timer]
 OnCalendar=Mon..Fri *-*-* 12:00:00 Asia/Seoul
+AccuracySec=1s
 Persistent=true
 Unit=market-briefing@intraday.service
 

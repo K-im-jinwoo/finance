@@ -14,7 +14,7 @@ import subprocess
 
 from stock_assistant.backtest import SWING_POLICY
 from stock_assistant.market_briefing import (
-    _commentary, _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
+    _commentary, _keywords, _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
 )
 from stock_assistant.models import OHLCV
 from stock_assistant.news_cost import NewsApiBudget, NewsCostBlocked
@@ -155,6 +155,7 @@ class MarketBriefingTests(unittest.TestCase):
     @patch("stock_assistant.market_briefing.collect_kr_flow")
     @patch("stock_assistant.market_briefing.datetime", wraps=datetime)
     def test_failed_live_close_does_not_relabel_legacy_flow_for_next_close(self, clock, kr, sectors):
+        self.enterContext(patch("stock_assistant.market_briefing.collect_krx_market_prices", return_value={}))
         stamp = AS_OF.replace(hour=15, minute=31)
         close = AS_OF.replace(hour=18, minute=10)
         later = close + timedelta(minutes=1)
@@ -466,7 +467,8 @@ class MarketBriefingTests(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertEqual(result["generator"], "FALLBACK_EVIDENCE")
 
-    def test_retry_repairs_json_and_numeric_failures_without_refetching(self):
+    @patch("stock_assistant.market_briefing.collect_krx_market_prices", return_value={})
+    def test_retry_repairs_json_and_numeric_failures_without_refetching(self, krx):
         self.seed_changes([4])
         for failure in (b"bad-json-private", self.response("private-reply 100001 87% 상승")):
             with self.subTest(failure=type(failure)), \
@@ -536,6 +538,346 @@ class MarketBriefingTests(unittest.TestCase):
             result = build_market_briefing("close", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
         launch.assert_called_once()
         self.assertEqual(result["generator"], "FALLBACK_EVIDENCE")
+
+    def seed_market(self, count=2):
+        excluded = ("ETF", "LEVERAGED_ETF", "INVERSE_ETF", "FUND", "PREFERRED", "SPAC", "OTHER")
+        rates = [1] * count + [30] * len(excluded)
+        self.seed_changes(rates)
+        rows = {}
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for i in range(len(rates)):
+                symbol = str(100001 + i)
+                market = "KOSPI" if i < count // 2 else "KOSDAQ"
+                asset = "COMMON" if i < count else excluded[i-count]
+                security = dict(name=f"기업{i}", market=market, industry="반도체",
+                                asset_type="COMMON" if asset == "FUND" else asset,
+                                company_kind="FUND" if asset == "FUND" else "NORMAL")
+                db.execute("UPDATE securities SET payload_json=? WHERE symbol=?", (json.dumps(security), symbol))
+                rows[symbol] = dict(symbol=symbol, name=f"기업{i}", market=market, sector_type="일반",
+                                    change_pct=Decimal(7 if i == 1 else -3 if i == 0 else 30),
+                                    close=Decimal(200), volume=1000, turnover=900000-i, market_cap=5000000)
+        return rows
+
+    def market_run(self, phase, rows, sample, *, news=False, untraded=None):
+        stamp = AS_OF.replace(hour=12 if phase == "INTRADAY" else 18, minute=5)
+        day = stamp.date().isoformat()
+        tick = stamp.replace(hour=15, minute=30) if phase == "CLOSE" else stamp
+        index = dict(value=2500, change_pct=1, as_of=tick.isoformat())
+        flow = dict(present=True, session=day, as_of=stamp.isoformat(), kospi=index, kosdaq=index)
+        feed = dict(present=bool(rows), session=day, rows=rows, untraded_rows=untraded or {},
+                    source="KRX_DELAYED" if phase == "INTRADAY" else "KRX_EOD")
+        captured = {}
+
+        def collect(snapshot, fetch, priority, *, max_symbols):
+            captured.update(base=snapshot.base.copy(), limit=max_symbols)
+            for symbol in sample:
+                snapshot._add(symbol, snapshot.base[symbol] * Decimal("1.2"), snapshot.target, stamp)
+
+        with patch("stock_assistant.market_briefing.datetime", wraps=datetime) as clock, \
+                patch("stock_assistant.market_briefing.collect_krx_market_prices", return_value=feed) as prices, \
+                patch("stock_assistant.market_briefing.collect_kr_flow", return_value=flow), \
+                patch("stock_assistant.market_briefing.collect_sectors", return_value={}) as sectors, \
+                patch("stock_assistant.market_briefing.SessionPrices.collect", autospec=True, side_effect=collect):
+            clock.now.return_value = stamp
+            result = build_market_briefing(phase, live_feeds="auto", fetch_live_news=news, **self.paths)
+            prices.assert_called_once_with(day, phase=phase, clock=unittest.mock.ANY)
+            receipt_clock = prices.call_args.kwargs["clock"]
+            self.assertEqual(receipt_clock(), stamp)
+            clock.now.return_value = stamp + timedelta(seconds=2)
+            self.assertEqual(receipt_clock(), stamp + timedelta(seconds=2))
+            sectors.assert_called_once_with(result["movers"]["session"])
+        return result, captured
+
+    def test_daily_universe_excludes_noncommon_assets_from_all_market_sections(self):
+        self.seed_market()
+        result, captured = self.market_run("INTRADAY", {}, [])
+        self.assertEqual(set(captured["base"]), {"100001", "100002"})
+        dist = result["distribution"]
+        self.assertEqual((dist["source"], dist["kospi_count"], dist["kosdaq_count"], dist["universe_count"],
+                          dist["coverage_pct"], dist["equal_weight_avg_pct"]), ("OHLCV", 1, 1, 2, 100, 1))
+        self.assertEqual(result["theme_summary"]["total_count"], 2)
+        self.assertEqual({r["symbol"] for r in result["movers"]["turnover"]}, {"100001", "100002"})
+        self.assertEqual(result["movers"]["turnover_basis"], "ESTIMATED")
+        self.assertIn("2025-01-02 기준", result["issues"][0]["title"])
+        self.assertIn("2025-01-02 기준", " ".join(result["highlights"]))
+
+    def test_intraday_krx_statistics_exclude_funds_and_toss_sample_and_prioritize_live_leaders(self):
+        rows = self.seed_market()
+        with patch("stock_assistant.market_briefing.NewsApiBudget") as budget, \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            budget.return_value.path.samefile.return_value = False
+            client = provider.return_value
+            client.archive_page.return_value = NewsPage((), 0, 1, 1, AS_OF)
+            result, captured = self.market_run("INTRADAY", rows, ["100001"], news=True)
+            self.assertEqual([c.kwargs["query"] for c in client.archive_page.call_args_list][:2], ["기업1", "기업0"])
+        self.assertEqual(captured["limit"], 200)
+        self.assertEqual(result["intraday_snapshot"]["leaders"][0]["change_pct"], 20)
+        dist = result["distribution"]
+        self.assertEqual((dist["source"], dist["delayed"], dist["equal_weight_avg_pct"]), ("KRX_DELAYED", True, 2))
+        self.assertEqual((dist["kospi_count"], dist["kosdaq_count"], dist["universe_count"], dist["coverage_pct"]),
+                         (1, 1, 2, 100))
+        for market, expected in (("kospi", -3), ("kosdaq", 7)):
+            index = result["market_overview"][market]
+            self.assertEqual((index["stock_count"], index["equal_avg_pct"]), (1, expected))
+        self.assertTrue(result["theme_summary"]["delayed"])
+        self.assertEqual(result["theme_summary"]["total_count"], 2)
+        self.assertEqual(result["movers"]["turnover_basis"], "ACTUAL")
+        self.assertEqual([r["turnover"] for r in result["movers"]["turnover"]], [900000, 899999])
+
+    def test_followup_and_ai_distinguish_noon_observation_from_delayed_krx_rate(self):
+        rows = self.seed_market()
+        morning = dict(present=True, base_session="2025-01-02", as_of=AS_OF.replace(minute=30).isoformat(),
+                       tracked=[dict(symbol="100001", name="기업0", change_pct=2)])
+        self.data.put("market_briefing", "ALL", dict(contract="MARKET_BRIEFING_V1", phase="PRE_MARKET",
+                      summary="장전 관측", as_of=AS_OF.isoformat(), pre_market=morning), observed_at=AS_OF)
+        for text, accepted in (("12:00 실시간 기업0 -3% 하락", False), ("12:00 관측 기업0 +20% 상승", True),
+                               ("KRX 지연 기업0 -3% 하락", True)):
+            with self.subTest(text=text), patch.dict(self.paths, ai_mode="hermes"), \
+                    patch("stock_assistant.market_briefing._hermes", return_value=self.response(text)) as hermes:
+                result, _ = self.market_run("INTRADAY", rows, ["100001"])
+                leader, = result["intraday_snapshot"]["leaders"]
+                followup, = result["issue_followup"]
+                self.assertEqual((leader["symbol"], leader["change_pct"]), ("100001", 20))
+                self.assertEqual((followup["symbol"], followup["current_pct"]), ("100001", 20))
+                self.assertEqual(result["market_overview"]["kospi"]["equal_avg_pct"], -3)
+                self.assertEqual(result["generator"], "HERMES_AI" if accepted else "FALLBACK_EVIDENCE")
+                if accepted:
+                    self.assertEqual(result["summary"], text)
+                else:
+                    self.assertEqual(hermes.call_args.kwargs["correction"], "summary / rate_mismatch")
+
+    def test_close_with_300_current_daily_bars_limits_toss_without_krx_fallback(self):
+        self.seed_market(300)
+        stamp = AS_OF.replace(hour=18, minute=10)
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            db.executemany("INSERT INTO ohlcv VALUES(?,?,?,?)", [
+                (str(100001+i), "2025-01-03", stamp.replace(hour=16).isoformat(),
+                 json.dumps({"close": 10200, "volume": 100})) for i in range(300)])
+        with patch("stock_assistant.market_briefing.datetime", wraps=datetime) as clock, \
+                patch("stock_assistant.market_briefing.collect_krx_market_prices") as prices, \
+                patch("stock_assistant.market_briefing.collect_kr_flow", return_value={}), \
+                patch("stock_assistant.market_briefing.collect_sectors", return_value={}), \
+                patch("stock_assistant.market_briefing.SessionPrices.collect", autospec=True) as collect:
+            clock.now.return_value = stamp
+            result = build_market_briefing("CLOSE", live_feeds="auto", **self.paths)
+        prices.assert_not_called()
+        collect.assert_called_once()
+        self.assertEqual(len(collect.call_args.args[0].base), 300)
+        self.assertEqual(collect.call_args.kwargs["max_symbols"], 200)
+        self.assertEqual(result["distribution"]["source"], "OHLCV")
+        self.assertEqual(result["movers"]["session"], "2025-01-03")
+
+    def test_noon_followup_never_fills_missing_observation_with_delayed_price(self):
+        rows = self.seed_market()
+        tracked = [dict(symbol=s, name=rows[s]["name"], change_pct=2) for s in ("100001", "100002")]
+        morning = dict(present=True, base_session="2025-01-02", as_of=AS_OF.replace(minute=30).isoformat(),
+                       tracked=tracked)
+        self.data.put("market_briefing", "ALL", dict(contract="MARKET_BRIEFING_V1", phase="PRE_MARKET",
+                      summary="장전 관측", as_of=AS_OF.isoformat(), pre_market=morning), observed_at=AS_OF)
+        result, _ = self.market_run("INTRADAY", rows, ["100001"])
+        self.assertEqual(result["distribution"]["source"], "KRX_DELAYED")
+        self.assertEqual(result["market_overview"]["kosdaq"]["equal_avg_pct"], 7)
+        self.assertEqual({r["symbol"]: r["current_pct"] for r in result["issue_followup"]},
+                         {"100001": 20, "100002": None})
+
+    def test_issue_badge_matches_each_issues_observed_or_delayed_source(self):
+        rows = self.seed_market()
+        rows["100001"]["name"] = "삼성전자"
+        reply = self.response("시장 요약")
+        reply["issues"] = [dict(title=title, detail=detail, stocks=[{"symbol": "100001"}])
+                           for title, detail in (("정오 시세", "12:00 관측 삼성전자 +20% 상승"),
+                                                 ("지연 시세", "KRX 지연 삼성전자 -3% 하락"))]
+        with patch.dict(self.paths, ai_mode="hermes"), \
+                patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result, _ = self.market_run("INTRADAY", rows, ["100001"])
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual([r["detail"] for r in result["issues"]], [r["detail"] for r in reply["issues"]])
+        self.assertEqual([(r["stocks"][0]["symbol"], r["stocks"][0]["change_pct"]) for r in result["issues"]],
+                         [("100001", 20), ("100001", -3)])
+
+    def test_noon_issue_title_binds_detail_and_badge_to_observed_price(self):
+        rows = self.seed_market()
+        rows["100001"]["name"] = "삼성전자"
+        reply = self.response("시장 요약")
+        reply["issues"] = [dict(title="12:00 실시간 관측", detail=text, stocks=[{"symbol": "100001"}])
+                           for text in ("삼성전자 -3% 하락", "삼성전자 +20% 상승")]
+        with patch.dict(self.paths, ai_mode="hermes"), \
+                patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result, _ = self.market_run("INTRADAY", rows, ["100001"])
+        self.assertEqual(result["generator"], "HERMES_AI")
+        issue, = result["issues"]
+        self.assertEqual(issue["detail"], "삼성전자 +20% 상승")
+        self.assertEqual((issue["stocks"][0]["symbol"], issue["stocks"][0]["change_pct"]), ("100001", 20))
+
+    def test_delayed_market_average_cannot_be_claimed_as_live_observation(self):
+        rows = self.seed_market()
+        rows["100002"]["change_pct"] = Decimal(-3)
+        evidence, _ = self.market_run("INTRADAY", rows, ["100001"])
+        self.assertEqual(evidence["distribution"]["equal_weight_avg_pct"], -3)
+        failure = {}
+        result = _commentary(self.response("실시간 관측 종목 평균 -3% 하락"), {}, evidence,
+                             delayed_source=True, observed_rates={"100001": 20}, failure=failure)
+        self.assertIsNone(result)
+        self.assertEqual(failure["reason"], "rate_mismatch")
+
+    def test_empty_toss_snapshot_leaves_delayed_followup_rate_unknown(self):
+        rows = self.seed_market()
+        morning = dict(present=True, base_session="2025-01-02", as_of=AS_OF.replace(minute=30).isoformat(),
+                       tracked=[dict(symbol="100001", name="기업0", change_pct=2)])
+        self.data.put("market_briefing", "ALL", dict(contract="MARKET_BRIEFING_V1", phase="PRE_MARKET",
+                      summary="장전 관측", as_of=AS_OF.isoformat(), pre_market=morning), observed_at=AS_OF)
+        result, _ = self.market_run("INTRADAY", rows, [])
+        self.assertEqual(result["distribution"]["source"], "KRX_DELAYED")
+        self.assertFalse(result["intraday_snapshot"]["present"])
+        followup, = result["issue_followup"]
+        self.assertEqual(followup["symbol"], "100001")
+        self.assertIsNone(followup["current_pct"])
+
+    def test_single_daily_stock_cannot_shrink_200_stock_master_for_krx_validation(self):
+        self.seed_changes([1])
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            db.executemany("INSERT INTO securities VALUES (?,?)", [
+                (str(100001+i), json.dumps(dict(name=f"기업{i}", market="KOSPI", asset_type="COMMON")))
+                for i in range(1, 200)])
+        row = dict(symbol="100001", name="기업0", market="KOSPI", close=Decimal(100),
+                   change_pct=Decimal(-3), turnover=100000, volume=1000)
+        result, _ = self.market_run("INTRADAY", {"100001": row}, [])
+        dist = result["distribution"]
+        self.assertEqual((dist["source"], dist["session"], dist["equal_weight_avg_pct"]), ("OHLCV", "2025-01-02", 1))
+
+    def test_comma_inherits_preceding_source_or_date_but_not_later_commentary(self):
+        self.seed_changes([-3])
+        evidence = build_market_briefing("intraday", as_of=AS_OF.replace(hour=12), **self.paths)
+        known = {"005930": dict(symbol="005930", name="삼성전자", change_pct=-3),
+                 "100001": dict(symbol="100001", name="예시기업", change_pct=-3)}
+        for text, reason in (("실시간 기준, 삼성전자 -3% 하락", "rate_mismatch"),
+                             ("12:00 관측 기준, 삼성전자 +20% 상승", None),
+                             ("오늘 기준, 예시기업 -3% 하락", "stale_rate_claim"),
+                             ("2025-01-02 기준 예시기업 -3% 하락, 오늘은 관망", None)):
+            with self.subTest(text=text):
+                failure = {}
+                result = _commentary(self.response(text), known, evidence, failure=failure,
+                                     delayed_source=True, observed_rates={"005930": 20})
+                if reason:
+                    self.assertIsNone(result)
+                    self.assertEqual(failure["reason"], reason)
+                else:
+                    self.assertEqual(result["summary"], text)
+
+    def test_master_without_daily_bars_rejects_one_krx_row_for_200_common_stocks(self):
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            db.executemany("INSERT INTO securities VALUES (?,?)", [
+                (str(100001+i), json.dumps(dict(name=f"기업{i}", market="KOSPI", asset_type="COMMON")))
+                for i in range(200)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0], 0)
+        row = dict(symbol="100001", name="기업0", market="KOSPI", close=Decimal(100),
+                   change_pct=Decimal(3), turnover=100000, volume=1000)
+        result, _ = self.market_run("INTRADAY", {"100001": row}, [])
+        self.assertEqual(result["distribution"], {"present": False})
+        self.assertIsNone(result["movers"]["session"])
+        self.assertEqual(result["movers"]["gainers"], [])
+
+    def test_one_krx_row_cannot_replace_two_hundred_daily_stocks(self):
+        rows = self.seed_market(200)
+        result, _ = self.market_run("INTRADAY", {"100001": rows["100001"]}, [])
+        dist = result["distribution"]
+        self.assertEqual((dist["source"], dist["session"], dist["universe_count"]), ("OHLCV", "2025-01-02", 200))
+        self.assertEqual((dist["up"], dist["equal_weight_avg_pct"]), (200, 1))
+        self.assertEqual(result["movers"]["session"], "2025-01-02")
+        self.assertEqual(result["theme_summary"]["total_count"], 200)
+
+    def test_krx_coverage_includes_untraded_common_stocks_in_denominator(self):
+        rows = self.seed_market(200)
+        traded = {s: rows[s] for s in list(rows)[:180]}
+        untraded = {s: {k: rows[s][k] for k in ("name", "market", "sector_type")} for s in list(rows)[180:200]}
+        result, _ = self.market_run("INTRADAY", traded, [], untraded=untraded)
+        dist = result["distribution"]
+        self.assertEqual((dist["source"], dist["universe_count"], dist["coverage_pct"]), ("KRX_DELAYED", 200, 90.0))
+        self.assertEqual((dist["kospi_count"], dist["kosdaq_count"]), (100, 80))
+        self.assertEqual(dist["up"] + dist["down"] + dist["flat"], 180)
+
+    def test_prior_breadth_rejects_today_but_later_comma_segment_does_not_redate_rate(self):
+        self.seed_changes([4, -2])
+        evidence = build_market_briefing("intraday", as_of=AS_OF.replace(hour=12), **self.paths)
+        known = {"100001": dict(symbol="100001", name="가상기업0", change_pct=4)}
+        self.assertEqual(evidence["distribution"]["session"], "2025-01-02")
+        failure = {}
+        self.assertIsNone(_commentary(self.response("오늘 상승 종목 비율 50%"), known, evidence, failure=failure))
+        self.assertEqual(failure["reason"], "stale_rate_claim")
+        for text in ("2025-01-02 기준 상승 종목 비율 50%", "2025-01-02 기준 가상기업0 +4% 상승, 오늘은 관망"):
+            self.assertIsNotNone(_commentary(self.response(text), known, evidence))
+
+    def test_single_observation_in_99_stock_universe_remains_a_snapshot(self):
+        self.seed_market(99)
+        result, _ = self.market_run("INTRADAY", {}, ["100001"])
+        sample = result["intraday_snapshot"]
+        self.assertEqual((sample["count"], sample["universe_count"]), (1, 99))
+        self.assertEqual(result["distribution"]["source"], "OHLCV")
+        self.assertEqual(result["distribution"]["universe_count"], 99)
+        self.assertEqual(result["theme_summary"]["session"], "2025-01-02")
+        self.assertIsNone(result["market_overview"]["kospi"]["equal_avg_pct"])
+
+    def test_krx_eod_supplies_after_hours_base_without_writing_daily_bars(self):
+        rows = self.seed_market()
+        before = self.stock.read_bytes()
+        result, captured = self.market_run("CLOSE", rows, ["100002"])
+        self.assertEqual(self.stock.read_bytes(), before)
+        self.assertEqual(captured["base"], {"100001": Decimal(200), "100002": Decimal(200)})
+        self.assertEqual(captured["limit"], 200)
+        self.assertEqual(result["after_hours"]["base_session"], "2025-01-03")
+        self.assertEqual(result["after_hours"]["leaders"][0]["change_pct"], 20)
+        self.assertEqual(result["movers"]["turnover_basis"], "ACTUAL")
+        dist = result["distribution"]
+        self.assertEqual((dist["session"], dist["source"], dist["delayed"]), ("2025-01-03", "KRX_EOD", False))
+
+    def test_small_or_single_market_sample_cannot_replace_prior_market_statistics(self):
+        symbols = list(self.seed_market(100))[:100]
+        for sample in (symbols[:10], symbols[:50], symbols[:38] + symbols[50:62]):
+            with self.subTest(count=len(sample), last=sample[-1]):
+                result, _ = self.market_run("INTRADAY", {}, sample)
+                self.assertEqual(result["intraday_snapshot"]["count"], len(sample))
+                self.assertEqual(result["distribution"]["source"], "OHLCV")
+                self.assertEqual(result["distribution"]["equal_weight_avg_pct"], 1)
+                self.assertEqual(result["theme_summary"]["session"], "2025-01-02")
+                self.assertEqual(result["theme_summary"]["total_count"], 100)
+                self.assertIsNone(result["market_overview"]["kospi"]["equal_avg_pct"])
+        result, _ = self.market_run("INTRADAY", {}, symbols[:37] + symbols[50:63])
+        self.assertEqual(result["distribution"]["source"], "INTRADAY_SAMPLE")
+        self.assertEqual(result["distribution"]["coverage_pct"], 50)
+
+    def test_prior_rates_reject_current_claims_but_allow_dated_neutral_and_observed_quotes(self):
+        self.seed_market()
+        evidence = build_market_briefing("pre-market", as_of=AS_OF, **self.paths)
+        known = {"100001": dict(symbol="100001", name="기업0", change_pct=1)}
+        theme = evidence["theme_summary"]["theme_map"][0]["theme"]
+        for label in ("기업0", theme, "전 종목 평균"):
+            for when in ("오늘", "당일", "현재", "지금", "실시간", "금일", "장중", "장전", "시간외"):
+                with self.subTest(label=label, when=when):
+                    failure = {}
+                    text = f"{when} {label} +1.00% 상승"
+                    self.assertIsNone(_commentary(self.response(text), known, evidence, failure=failure))
+                    self.assertEqual(failure["reason"], "stale_rate_claim")
+            for when in ("", "2025-01-02 기준"):
+                self.assertIsNotNone(_commentary(self.response(f"{when} {label} +1.00% 상승"), known, evidence))
+        known["100001"]["change_pct"] = 5
+        evidence["pre_market"] = dict(present=True, as_of=AS_OF.replace(minute=30).isoformat(),
+                                      leaders=[known["100001"]])
+        self.assertIsNotNone(_commentary(self.response("오늘 장전 08:30 기업0 +5%"), known, evidence))
+
+    def test_discovery_removes_noise_and_keeps_market_news_url_and_material_keywords(self):
+        titles = ("[포토] 코스피 개장", "코스피 목표주가 상승", "曺 탄핵 공방", "탄핵 정국에 코스피 2% 하락")
+        articles = tuple(NewsArticle(t, f"https://example.invalid/{i}", AS_OF, AS_OF) for i, t in enumerate(titles))
+        with patch("stock_assistant.market_briefing.NewsApiBudget") as budget, \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            budget.return_value.path.samefile.return_value = False
+            provider.return_value.archive_page.side_effect = lambda query, start: NewsPage(
+                articles if query == "코스피" else (), 4, 1, 1, AS_OF)
+            news = _live_news([], (self.stock, self.research))
+        self.assertEqual([(r["title"], r["url"]) for r in news], [(titles[-1], "https://example.invalid/3")])
+        keywords = _keywords([dict(title="코스피 하락 상승 반도체", symbol="", summary="")])
+        self.assertEqual([r["keyword"] for r in keywords], ["반도체"])
 
     def test_discovery_queries_use_master_and_saved_issuers_with_one_reservation(self):
         self.seed_changes([9, 8, 7, 6, 5])

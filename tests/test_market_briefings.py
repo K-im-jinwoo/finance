@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from research_dashboard.server import Handler
-from research_dashboard.briefing_bridge import market_briefings
+from research_dashboard.briefing_bridge import _details, market_briefings
 from research_dashboard.phase_b_db import research_database_path, stock_database_path
 from stock_assistant.market_briefing import publish_market_briefing
 from stock_assistant.repository import StockRepository
@@ -57,6 +57,53 @@ class BriefingBatchTests(unittest.TestCase):
         self.research = research_database_path(self.root)
         StockRepository(self.stock)
         ResearchData(self.research, source_database=self.stock)
+
+    def test_optional_market_metadata_is_validated_without_changing_legacy_sections(self):
+        day, at = "2025-01-03", "2025-01-03T12:00:00+09:00"
+        tile = dict(theme="철강", leader_symbol="005930", leader_name="예시기업", weight=1, count=1, avg_change_pct=4)
+        record = dict(phase="INTRADAY", as_of=at, movers={"session": day},
+                      distribution=dict(present=True, session=day, up=1, flat=0, down=1, equal_weight_avg_pct=1,
+                                        buckets=[dict(label=str(i), count=int(i in (0, 6))) for i in range(7)]),
+                      market_overview=dict(present=True, session=day, as_of=at, kospi=dict(value=2500, change_pct=1)),
+                      theme_summary=dict(present=True, session=day, classified_count=1, total_count=2, theme_map=[tile]))
+        legacy = _details(record)
+        self.assertEqual(legacy["distribution"], record["distribution"])
+        self.assertEqual(legacy["theme_summary"]["theme_map"], [tile])
+        self.assertNotIn("delayed", legacy["theme_summary"])
+        self.assertNotIn("turnover_basis", legacy["movers"])
+        self.assertNotIn("stock_count", legacy["market_overview"]["kospi"])
+        for source in ("KRX_DELAYED", "KRX_EOD", "OHLCV", "INTRADAY_SAMPLE"):
+            delayed = source == "KRX_DELAYED"
+            basis = "ACTUAL" if source.startswith("KRX_") else "ESTIMATED"
+            metadata = dict(kospi_count=1, kosdaq_count=1, universe_count=4, coverage_pct=50, source=source, delayed=delayed)
+            record["distribution"].update(metadata)
+            record["theme_summary"]["delayed"] = delayed
+            record["market_overview"]["kospi"]["stock_count"] = 1
+            record["movers"]["turnover_basis"] = basis
+            item = _details(record)
+            self.assertEqual(item["distribution"], {**legacy["distribution"], **metadata})
+            self.assertIs(item["theme_summary"]["delayed"], delayed)
+            self.assertEqual(item["market_overview"]["kospi"]["stock_count"], 1)
+            self.assertEqual(item["movers"]["turnover_basis"], basis)
+        record["theme_summary"]["delayed"] = "false"
+        record["market_overview"]["kospi"]["stock_count"] = -2
+        record["movers"]["turnover_basis"] = "UNKNOWN"
+        for pct in (-1, 101, float("nan")):
+            record["distribution"].update(kospi_count=-1, kosdaq_count=True, universe_count="4",
+                                          coverage_pct=pct, source="UNKNOWN", delayed=1)
+            self.assertEqual(_details(record), legacy)
+
+    def test_contradictory_distribution_metadata_is_rejected_while_legacy_counts_survive(self):
+        legacy = dict(present=True, session="2025-01-03", up=1, flat=0, down=1, equal_weight_avg_pct=0,
+                      buckets=[dict(label=str(i), count=int(i in (0, 6))) for i in range(7)])
+        record = dict(phase="INTRADAY", as_of="2025-01-03T12:00:00+09:00", distribution=legacy)
+        self.assertEqual(_details(record)["distribution"], legacy)
+        for metadata in (dict(source="KRX_DELAYED", delayed=False), dict(source="KRX_DELAYED"),
+                         dict(source="OHLCV", delayed=True), dict(universe_count=1),
+                         dict(kospi_count=2, kosdaq_count=1)):
+            with self.subTest(metadata=metadata):
+                item = _details(dict(record, distribution={**legacy, **metadata}))
+                self.assertEqual(item["distribution"], {"present": False})
 
     def test_close_theme_map_survives_v1_history_without_diagnostics(self):
         stamp = datetime(2025, 1, 3, 9, tzinfo=timezone.utc)

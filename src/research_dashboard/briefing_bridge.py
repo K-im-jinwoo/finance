@@ -91,9 +91,28 @@ def _distribution(row, day):
     totals = [sum(counts[:3]), counts[3], sum(counts[4:])]
     if not sum(counts) or totals != [_count(row.get(k)) for k in ("up", "flat", "down")]:
         return missing
-    return {"present": True, "session": row["session"], "buckets": buckets,
-            "up": totals[0], "flat": totals[1], "down": totals[2],
-            "equal_weight_avg_pct": _finite(row.get("equal_weight_avg_pct"))}
+    result = {"present": True, "session": row["session"], "buckets": buckets,
+              "up": totals[0], "flat": totals[1], "down": totals[2],
+              "equal_weight_avg_pct": _finite(row.get("equal_weight_avg_pct"))}
+    for key in ("kospi_count", "kosdaq_count", "universe_count"):
+        if _count(row.get(key)) is not None:
+            result[key] = row[key]
+    coverage = _finite(row.get("coverage_pct"))
+    if coverage is not None and 0 <= coverage <= 100:
+        result["coverage_pct"] = coverage
+    if row.get("source") in ("KRX_DELAYED", "KRX_EOD", "OHLCV", "INTRADAY_SAMPLE"):
+        result["source"] = row["source"]
+    if isinstance(row.get("delayed"), bool):
+        result["delayed"] = row["delayed"]
+    total = sum(counts)
+    if result.get("universe_count", total) < total:
+        return missing
+    if ("kospi_count" in result and "kosdaq_count" in result
+            and result["kospi_count"] + result["kosdaq_count"] > total):
+        return missing
+    if "source" in result and (result["source"] == "KRX_DELAYED") != result.get("delayed", False):
+        return missing
+    return result
 
 
 def _upper_limits(row, day):
@@ -113,6 +132,8 @@ def _themes(section, cutoff):
             or not classified or not total or classified > total):
         return {"present": False}
     result = {"present": True, "session": session, "classified_count": classified, "total_count": total}
+    if isinstance(section.get("delayed"), bool):
+        result["delayed"] = section["delayed"]
     for key, limit in (("strong_themes", 3), ("weak_themes", 2), ("theme_map", 16)):
         tiles = {}
         rows = _rows(section.get(key), limit, {"theme": 40, "leader_symbol": 12, "leader_name": 64},
@@ -229,6 +250,8 @@ def _details(record):
     if isinstance(movers, dict):
         fields["movers"] = {key: _stocks(movers.get(key)) for key in ("gainers", "losers", "turnover")}
         fields["movers"]["session"] = movers.get("session") if _utf8(movers.get("session")) else None
+        if movers.get("turnover_basis") in ("ACTUAL", "ESTIMATED"):
+            fields["movers"]["turnover_basis"] = movers["turnover_basis"]
     return fields
 
 

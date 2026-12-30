@@ -259,6 +259,34 @@ it.each([
   if (phase === 'INTRADAY') expect(screen.getByText('2026-12-28 12:00 관측')).toBeTruthy()
 })
 
+it('shows delayed KRX coverage, index counts and actual turnover during trading', async () => {
+  const session = themeSummary.session
+  const item = { ...latest, phase: 'INTRADAY', theme_summary: { ...themeSummary, delayed: true },
+    movers: { ...latest.movers, turnover_basis: 'ACTUAL' },
+    market_overview: { present: true, session, as_of: latest.as_of, investor_flow: {},
+      kospi: { value: 2500, change_pct: 1, equal_avg_pct: 2, stock_count: 80 },
+      kosdaq: { value: 750, change_pct: -1, equal_avg_pct: -2, stock_count: 110 },
+      foreign_top_buys: [], institution_top_buys: [], dual_buys: [] },
+    distribution: { present: true, session, up: 100, flat: 20, down: 70, delayed: true, source: 'KRX_DELAYED',
+      kospi_count: 80, kosdaq_count: 110, coverage_pct: 95, universe_count: 200, buckets: [{ label: '상승', count: 100 }] } }
+  mount(Market, { present: true, history: [item] })
+  fireEvent.click(await screen.findByText('보조 자료'))
+  expect(screen.getAllByText('KRX 20분 지연')).toHaveLength(2)
+  for (const label of ['(80종목)', '(110종목)', '코스피 80 · 코스닥 110', '수집률 95% (190/200)',
+    '2026-12-28 KRX 20분 지연 기준']) expect(screen.getByText(label)).toBeTruthy()
+  const movers = within(screen.getByRole('table', { name: '주도 종목' }))
+  expect(movers.getByRole('columnheader', { name: '거래대금' })).toBeTruthy()
+  expect(movers.queryByText('추정 거래대금')).toBeNull()
+})
+
+it('labels the previous intraday theme map without implying a current observation', async () => {
+  mount(Market, { present: true, history: [{ ...latest, phase: 'INTRADAY',
+    theme_summary: { ...themeSummary, session: '2026-12-24' } }] })
+  const panel = (await screen.findByText('직전 거래일 테마맵')).closest('section')!
+  expect(panel.textContent).toContain('직전 거래일 · 2026-12-24 일봉 기준')
+  expect(panel.textContent).not.toContain('12:00 관측')
+})
+
 it('identifies the previous session independently on the close distribution, map and limits', async () => {
   const session = '2026-12-24'
   mount(Market, { present: true, history: [{ ...latest, theme_summary: { ...themeSummary, session },

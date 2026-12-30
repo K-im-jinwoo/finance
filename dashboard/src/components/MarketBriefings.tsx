@@ -17,11 +17,13 @@ type Issue = { title: string; detail?: string; stocks?: Stock[] }
 type Distribution = {
   session: string; buckets: { label: string; count: number }[]
   up: number; flat: number; down: number; equal_weight_avg_pct: number | null
+  kospi_count?: number; kosdaq_count?: number; universe_count?: number; coverage_pct?: number
+  source?: 'KRX_DELAYED' | 'KRX_EOD' | 'OHLCV' | 'INTRADAY_SAMPLE'; delayed?: boolean
 }
 export type Section<T> = { present: false } | ({ present: true } & T)
 export const markets = { kospi: '코스피', kosdaq: '코스닥' }
 export type MarketKey = keyof typeof markets
-type MarketIndex = { value: number; change_pct: number; equal_avg_pct?: number | null; as_of?: string }
+type MarketIndex = { value: number; change_pct: number; equal_avg_pct?: number | null; stock_count?: number; as_of?: string }
 type Buy = Stock & { net_buy: number }
 type Flow = { foreign?: number; institution?: number; retail?: number }
 type MarketOverview = Partial<Record<MarketKey, MarketIndex>> & {
@@ -56,7 +58,7 @@ type RecordBody = {
   generator?: 'HERMES_AI' | 'FALLBACK_EVIDENCE'
   issues?: Issue[]
   checkpoints?: string[]
-  movers?: { session?: string | null; gainers?: Stock[]; turnover?: Stock[]; losers?: Stock[] }
+  movers?: { session?: string | null; gainers?: Stock[]; turnover?: Stock[]; losers?: Stock[]; turnover_basis?: 'ACTUAL' | 'ESTIMATED' }
 }
 export type Briefing = RecordBody & { phase: Phase; id?: string }
 type Briefings = Presence & {

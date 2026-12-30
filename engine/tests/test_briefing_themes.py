@@ -20,6 +20,22 @@ AT = datetime(2025, 1, 3, 8, 35, tzinfo=KST)
 
 
 class ThemeTests(unittest.TestCase):
+    def test_dart_code_beats_broad_krx_sector_after_business_and_name(self):
+        profiles = {"000001": {"industry_code": "26111"}, "000002": {"industry_code": "31111"},
+                    "000003": {"industry_code": "261", "business": "배터리 제조"}}
+        rows = build_theme_dictionary({"000002": {"name": "SK하이닉스"}}, profiles,
+                                      {symbol: "화학" for symbol in profiles})
+        self.assertEqual([rows[s]["theme"] for s in profiles], ["반도체·HBM", "반도체·HBM", "2차전지·리튬"])
+
+    def test_related_expansion_excludes_broad_industries(self):
+        for theme in ("조선", "2차전지·리튬", "전기·전자", "일반서비스", "정유·화학", "금융·창투사", "기계·장비"):
+            with self.subTest(theme=theme):
+                stocks = {s: dict(symbol=s, name=s, theme=theme, change_pct=3) for s in ("000001", "000002")}
+                issues = [{"stocks": [stocks["000001"]]}]
+                expand_related(issues, stocks)
+                expected = list(stocks) if theme in ("조선", "2차전지·리튬") else ["000001"]
+                self.assertEqual([r["symbol"] for r in issues[0]["stocks"]], expected)
+
     def test_ksic_coverage_and_verified_name_or_business_precedence(self):
         profiles = {f"{i:06}": {"industry_code": code} for i, code in
                     enumerate(("24111", "30399", "58222", "24111", "99999", "24111"))}

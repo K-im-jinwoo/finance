@@ -97,11 +97,11 @@ def build_theme_dictionary(securities, profiles, sectors=None, *, symbols=()):
         label = _first(rows, ("theme",))
         code = _first(rows, ("industry_code", "induty_code"))
         name = _text(security.get("name")).casefold()
-        theme = _theme(label) or label or _theme(business) or BY_NAME.get(name) or _theme(industry)
+        theme = _theme(label) or label or _theme(business) or BY_NAME.get(name)
         if not theme and code.isdigit():
             theme = next((INDUSTRY_PREFIXES[code[:n]] for n in range(min(len(code), 5), 1, -1)
                           if code[:n] in INDUSTRY_PREFIXES), "")
-        theme = (theme or industry)[:40]
+        theme = (theme or _theme(industry) or industry)[:40]
         description = business or industry or (f"{theme} 관련 업종" if theme else "")
         result[symbol] = {k: v for k, v in (("theme", theme), ("description", description)) if v}
     return result
@@ -134,6 +134,12 @@ def summarize_themes(stocks, changes, session):
             "theme_map": sorted(tiles, key=lambda row: (-row["weight"], row["theme"]))[:16]}
 
 
+EXPANDABLE_THEMES = {
+    "반도체·HBM", "2차전지·리튬", "방산", "조선", "원전", "전력기기", "로봇·휴머노이드", "바이오·제약",
+    "화장품·뷰티", "엔터·미디어", "게임", "자동차", "우주·항공", "보안·AI소프트웨어", "해운·항공",
+}
+
+
 def expand_related(issues, stocks, pre_market=None):
     """Only same-theme, same-direction peers from the representative's own session."""
     for issue in issues:
@@ -144,7 +150,7 @@ def expand_related(issues, stocks, pre_market=None):
         universe = pre_market if pre_market and first["symbol"] in pre_market else stocks
         primary = universe.get(first["symbol"], {})
         theme, rate = primary.get("theme"), primary.get("change_pct")
-        if not theme or not rate or rate != first.get("change_pct"):
+        if theme not in EXPANDABLE_THEMES or not rate or rate != first.get("change_pct"):
             continue
         seen = {row["symbol"] for row in existing}
         peers = [row for symbol, row in universe.items() if symbol not in seen and row.get("theme") == theme

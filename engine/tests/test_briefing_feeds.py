@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 from stock_assistant.briefing_feeds import (
     US_FEATURED, US_INDICES, SessionPrices, clean_market_overview, clean_us_market, collect_kr_flow,
-    collect_sectors, collect_us_market, parse_buys, parse_investors, parse_kr_index, parse_us_chart,
+    collect_krx_market_prices, collect_sectors, collect_us_market, parse_buys, parse_investors, parse_kr_index, parse_us_chart,
 )
 from stock_assistant.daytrade import POLICY_VERSION
 from stock_assistant.daytrade.contracts import KST
@@ -64,6 +64,95 @@ def kr_fixture(url, *, query=None, form=None, timeout_seconds):
 
 
 class PublicFeedTests(unittest.TestCase):
+    def test_krx_all_market_prices_filter_and_normalize_delayed_and_close_rows(self):
+        row = dict(ISU_ABBRV="예시기업", SECT_TP_NM="일반", TDD_CLSPRC="12,345", FLUC_RT="-1.25",
+                   ACC_TRDVOL="1,200", ACC_TRDVAL="14,000,100", MKTCAP="123,456,789")
+        rows = [dict(row, ISU_SRT_CD=f"{i:06}", MKT_NM=market)
+                for i, market in enumerate(("KOSPI", "KOSDAQ", "KOSDAQ GLOBAL", "KONEX"), 1)]
+        for i, bad in enumerate(({"ACC_TRDVOL": "0"}, {"FLUC_RT": "NaN"}, {"FLUC_RT": "-100"},
+                                 {"TDD_CLSPRC": "0"}, {"ACC_TRDVAL": "-1"}, {"TRD_DD": "20250101"}), 5):
+            rows.append(dict(rows[0], ISU_SRT_CD=f"{i:06}", **bad))
+        for phase, clock, expected, source, delay in (
+                ("INTRADAY", "PM 02:18:53", "14:18:53", "KRX_DELAYED", 20),
+                ("CLOSE", "PM 06:10:00", "18:10:00", "KRX_EOD", 0)):
+            with self.subTest(phase=phase):
+                fetch = Mock(return_value=JsonResponse(200, {"OutBlock_1": rows,
+                             "CURRENT_DATETIME": "2025.01.02 " + clock}))
+                data = collect_krx_market_prices("2025-01-02", phase=phase, fetch=fetch)
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.kwargs, {"headers": EXPECTED_KRX_HEADERS, "timeout_seconds": 5,
+                    "form": {"bld": "dbms/MDC/STAT/standard/MDCSTAT01501", "mktId": "ALL", "trdDd": "20250102",
+                             "share": "1", "money": "1", "csvxls_isNo": "false", "locale": "ko_KR"}})
+                self.assertTrue(data["present"])
+                self.assertEqual((data["session"], data["source"], data["delayed"], data["delay_minutes"]),
+                                 ("2025-01-02", source, bool(delay), delay))
+                self.assertEqual(data["as_of"], f"2025-01-02T{expected}+09:00")
+                self.assertEqual(data["untraded_count"], 1)
+                self.assertEqual(set(data["untraded_rows"]), {"000005"})
+                self.assertEqual({s: r["market"] for s, r in data["rows"].items()},
+                                 {"000001": "KOSPI", "000002": "KOSDAQ", "000003": "KOSDAQ"})
+                self.assertEqual(data["rows"]["000001"], dict(symbol="000001", name="예시기업", market="KOSPI",
+                    sector_type="일반", close=Decimal("12345"), change_pct=Decimal("-1.25"), volume=1200,
+                    turnover=14000100, market_cap=123456789))
+
+    def test_krx_clock_checks_response_against_receipt_instead_of_request_start(self):
+        start = NOW.replace(hour=12, minute=5)
+        received = start + timedelta(seconds=2)
+        row = dict(ISU_SRT_CD="005930", MKT_NM="KOSPI", TDD_CLSPRC="105", FLUC_RT="5",
+                   ACC_TRDVOL="100", ACC_TRDVAL="10500")
+        for second in (1, 5):
+            with self.subTest(second=second):
+                payload = {"OutBlock_1": [row], "CURRENT_DATETIME": f"2025.01.03 PM 12:05:0{second}"}
+                fetch = Mock(return_value=JsonResponse(200, payload))
+
+                def clock():
+                    fetch.assert_called_once()
+                    return received
+
+                result = collect_krx_market_prices("2025-01-03", cutoff=start, clock=clock, fetch=fetch)
+                if second == 1:
+                    self.assertTrue(result["present"])
+                    self.assertEqual(result["as_of"], "2025-01-03T12:05:01+09:00")
+                    self.assertEqual(set(result["rows"]), {"005930"})
+                else:
+                    self.assertEqual(result, {"present": False})
+
+    def test_krx_prices_require_session_and_phase_time_at_or_before_cutoff(self):
+        row = dict(ISU_SRT_CD="005930", MKT_NM="KOSPI", TDD_CLSPRC="105", FLUC_RT="5",
+                   ACC_TRDVOL="100", ACC_TRDVAL="10500", TRD_DD="20250103")
+        noon = NOW.replace(hour=12, minute=0)
+        for phase, cutoff, stamp in (
+                ("CLOSE", CLOSE, "2025.01.03 AM 11:59:00"),
+                ("CLOSE", CLOSE, "2025.01.02 PM 06:10:00"),
+                ("CLOSE", CLOSE + timedelta(days=1), "2025.01.04 PM 06:10:00"),
+                ("CLOSE", CLOSE, "2025.01.03 PM 06:10:01"),
+                ("CLOSE", CLOSE, None),
+                ("INTRADAY", noon, "2025.01.03 AM 08:59:00"),
+                ("INTRADAY", noon, "2025.01.03 PM 12:00:01")):
+            with self.subTest(phase=phase, stamp=stamp):
+                payload = {"OutBlock_1": [row]}
+                if stamp is not None:
+                    payload["CURRENT_DATETIME"] = stamp
+                fetch = Mock(return_value=JsonResponse(200, payload))
+                self.assertEqual(collect_krx_market_prices("2025-01-03", phase=phase, cutoff=cutoff, fetch=fetch),
+                                 {"present": False})
+
+    def test_krx_prices_isolate_empty_and_failed_responses(self):
+        for fetch in (Mock(return_value=JsonResponse(200, {"OutBlock_1": []})),
+                      Mock(return_value=JsonResponse(503, {})), Mock(side_effect=NetworkError("offline"))):
+            self.assertEqual(collect_krx_market_prices("2025-01-02", fetch=fetch), {"present": False})
+
+    def test_index_stock_count_requires_positive_integer(self):
+        data = collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02", fetch=kr_fixture)
+        for count in (803, 0, -1, True, "803", 2.5):
+            with self.subTest(count=count):
+                data["kospi"]["stock_count"] = count
+                index = clean_market_overview(data, NOW)["kospi"]
+                if count == 803:
+                    self.assertEqual(index["stock_count"], 803)
+                else:
+                    self.assertNotIn("stock_count", index)
+
     def test_request_diagnostics_count_rows_per_parser_without_payloads(self):
         def fetch(url, **kwargs):
             form = kwargs.get("form")
@@ -329,6 +418,7 @@ class FeedStorageTests(unittest.TestCase):
     @patch("stock_assistant.market_briefing.collect_sectors", return_value={})
     @patch("stock_assistant.market_briefing.collect_kr_flow")
     def test_close_live_index_requires_explicit_close_phase_to_merge_1531_flow(self, kr, sectors):
+        self.enterContext(patch("stock_assistant.market_briefing.collect_krx_market_prices", return_value={}))
         stamp = CLOSE.replace(hour=15, minute=31)
         kr.return_value = {"present": True, "session": "2025-01-03", "as_of": CLOSE.isoformat(),
                            "kospi": {"as_of": stamp.replace(minute=30).isoformat(),
@@ -518,6 +608,28 @@ class FeedStorageTests(unittest.TestCase):
 
 
 class SnapshotContractTests(unittest.TestCase):
+    def test_price_limit_applies_to_priority_and_candle_requests(self):
+        base = {str(100000+i): (Decimal(100), None) for i in range(250)}
+        prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": base})
+        fetch = Mock(side_effect=[JsonResponse(200, {"result": [
+            dict(symbol="100249", lastPrice="101", currency="KRW", timestamp=NOW.replace(minute=30).isoformat())]}),
+            JsonResponse(503, {})])
+        prices.collect(fetch, ["100249"], max_symbols=2, clock=lambda: NOW, pause=lambda _: None)
+        self.assertEqual(fetch.call_args_list[0].kwargs["query"]["symbols"], "100249,100000")
+        self.assertEqual(fetch.call_args_list[1].kwargs["query"]["symbol"], "100000")
+        self.assertEqual(prices.changes(), {"100249": 1})
+
+    def test_close_base_requires_same_day_and_preserves_existing_close(self):
+        prices = SessionPrices("CLOSE", CLOSE, {})
+        closes = {"005930": Decimal(100)}
+        prices.set_base("2025-01-02", closes)
+        self.assertFalse(prices.base)
+        prices.set_base("2025-01-03", closes)
+        closes["005930"] = Decimal(200)
+        prices.set_base("2025-01-03", closes)
+        self.assertEqual(prices.base_day, "2025-01-03")
+        self.assertEqual(prices.base, {"005930": Decimal(100)})
+
     def collect_batch(self, symbols, rows):
         prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {
             symbol: (Decimal(100), None) for symbol in symbols}})

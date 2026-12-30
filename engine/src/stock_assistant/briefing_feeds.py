@@ -32,7 +32,7 @@ SNAPSHOTS = {"PRE_MARKET": ("pre_market", 8, 30), "INTRADAY": ("intraday_snapsho
              "CLOSE": ("after_hours", 18, 0)}
 
 
-def _number(raw, *, integer=False):
+def _number(raw, *, integer=False, decimal=False):
     if type(raw) not in (str, int, float, Decimal):
         return None
     text = str(raw).strip().replace("−", "-")
@@ -41,6 +41,8 @@ def _number(raw, *, integer=False):
     number = Decimal(text.replace(",", ""))
     if abs(number) > 10**18 or (integer and number != int(number)):
         return None
+    if decimal:
+        return number
     return int(number) if integer else float(number)
 
 
@@ -258,6 +260,72 @@ def _krx_rows(payload, session, stats=None, *, sectors=False):
             yield row
 
 
+def _krx_clock(raw):
+    match = re.fullmatch(r"(\d{4}\.\d{2}\.\d{2}) (AM|PM) (0?[1-9]|1[012]):(\d\d):(\d\d)", _name(raw))
+    if match:
+        try:
+            day = date.fromisoformat(match[1].replace(".", "-"))
+            hour = int(match[3]) % 12 + (12 if match[2] == "PM" else 0)
+            return datetime(day.year, day.month, day.day, hour, int(match[4]), int(match[5]), tzinfo=KST)
+        except ValueError:
+            pass
+    return None
+
+
+def collect_krx_market_prices(session, *, phase="INTRADAY", cutoff=None, clock=None, fetch=None):
+    def parse_prices(payload, session, *, stats):
+        effective_cutoff = instant(clock()) if clock else (instant(cutoff) if cutoff is not None else None)
+        stamp = _krx_clock(payload.get("CURRENT_DATETIME"))
+        if stamp is None:
+            if phase == "CLOSE":
+                return {}
+        else:
+            start = (15, 30) if phase == "CLOSE" else (9, 0)
+            if (stamp.date().isoformat() != session or (stamp.hour, stamp.minute) < start
+                    or (effective_cutoff is not None and stamp > effective_cutoff)):
+                return {}
+        rows = {}
+        untraded_rows = {}
+        for row in _krx_rows(payload, session, stats):
+            if stamp is None and "TRD_DD" not in row and "BAS_DD" not in row:
+                continue
+            market = _name(row.get("MKT_NM"))
+            if market == "KOSDAQ GLOBAL":
+                market = "KOSDAQ"
+            symbol = _name(row.get("ISU_SRT_CD"))
+            if market not in KR_MARKETS or not is_korean_security_symbol(symbol):
+                continue
+            metadata = {"name": _name(row.get("ISU_ABBRV")) or symbol, "market": market,
+                        "sector_type": _name(row.get("SECT_TP_NM"))}
+            volume = _number(row.get("ACC_TRDVOL"), integer=True)
+            if volume == 0:
+                if symbol not in rows:
+                    untraded_rows[symbol] = metadata
+                continue
+            turnover = _number(row.get("ACC_TRDVAL"), integer=True)
+            cap = _number(row.get("MKTCAP"), integer=True)
+            close, pct = (_number(row.get(key), decimal=True) for key in ("TDD_CLSPRC", "FLUC_RT"))
+            if (volume is None or volume < 0 or turnover is None or turnover < 0
+                    or close is None or close <= 0 or pct is None or not -100 < pct <= 10000):
+                continue
+            untraded_rows.pop(symbol, None)
+            rows[symbol] = {"symbol": symbol, **metadata,
+                            "close": close, "change_pct": pct, "volume": volume, "turnover": turnover,
+                            "market_cap": cap if cap is not None and cap >= 0 else None}
+        stats.update(valid_rows=len(rows), untraded_count=len(untraded_rows))
+        if not rows:
+            return {}
+        delayed = phase == "INTRADAY"
+        return {"present": True, "session": session, "source": "KRX_DELAYED" if delayed else "KRX_EOD",
+                "delayed": delayed, "delay_minutes": 20 if delayed else 0,
+                "as_of": stamp.isoformat() if stamp else None, "untraded_count": len(untraded_rows),
+                "untraded_rows": untraded_rows, "rows": rows}
+
+    query = {"bld": "dbms/MDC/STAT/standard/MDCSTAT01501", "mktId": "ALL", "trdDd": session.replace("-", ""),
+             "share": "1", "money": "1", "csvxls_isNo": "false", "locale": "ko_KR"}
+    return _request(fetch, KRX_STAT, query, parser=parse_prices, session=session) or {"present": False}
+
+
 def parse_investors(payload, session, *, stats=None):
     totals = {}
     for row in _krx_rows(payload, session, stats):
@@ -320,6 +388,8 @@ def clean_market_overview(data, cutoff, *, closing=False):
             timestamp_ok = timestamp_ok and (min(timestamps) >= market_close if timestamps else _closed_index(index))
         if value and value > 0 and rate is not None and timestamp_ok:
             result[key] = {"value": value, "change_pct": rate, "equal_avg_pct": _pct(index.get("equal_avg_pct"))}
+            if type(index.get("stock_count")) is int and index["stock_count"] > 0:
+                result[key]["stock_count"] = index["stock_count"]
             if timestamps:
                 result[key]["as_of"] = min(timestamps).isoformat()
             if _closed_index(index):
@@ -440,6 +510,11 @@ class SessionPrices:
                     self.base_day = day
                 break
 
+    def set_base(self, day, closes_map):
+        if self.key == "after_hours" and not self.base and day == self.target.date().isoformat() and closes_map:
+            self.base_day = day
+            self.base = dict(closes_map)
+
     def _add(self, symbol, price, source, observed):
         if not is_korean_security_symbol(symbol) or symbol not in self.base:
             return
@@ -526,12 +601,12 @@ class SessionPrices:
 
         self._log("read_daytrade", "observed" if len(self.points) > before else "no_new_symbols")
 
-    def collect(self, fetch, priority, *, clock=lambda: datetime.now(timezone.utc), pause=sleep):
+    def collect(self, fetch, priority, *, clock=lambda: datetime.now(timezone.utc), pause=sleep, max_symbols: int = 4000):
         """Bounded Toss reads only. Request completed 1m candles for later quotes in the priority list."""
         self.candle_fills = 0
         reason = "failed"
         try:
-            reason = self._collect(fetch, priority, clock, pause)
+            reason = self._collect(fetch, priority, clock, pause, max_symbols)
         finally:
             self._log("collect", reason or "complete")
 
@@ -558,7 +633,7 @@ class SessionPrices:
         self._log("prices", "batch_summary", requested=len(batch), untraded=untraded,
                   invalid=invalid, accepted=len(self.points) - before, missing_from_response=len(batch) - len(rows))
 
-    def _collect(self, fetch, priority, clock, pause):
+    def _collect(self, fetch, priority, clock, pause, max_symbols):
         if fetch is None:
             return "missing_token"
         if not self.base:
@@ -567,7 +642,8 @@ class SessionPrices:
             return "outside_window"
         deadline = monotonic() + 35
         symbols = list(dict.fromkeys(s for s in [*priority, *self.base] if s in self.base and s not in self.points))
-        for start in range(0, min(len(symbols), 4000), 200):
+        symbols = symbols[:max(0, min(max_symbols, 4000))]
+        for start in range(0, len(symbols), 200):
             if monotonic() > deadline:
                 return "deadline"
             batch = symbols[start:start+200]

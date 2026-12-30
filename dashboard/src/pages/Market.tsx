@@ -25,7 +25,7 @@ function Movers({ movers }: { movers: NonNullable<Briefing['movers']> }) {
       {rankings.map(([key, label]) => <button key={key} aria-pressed={ranking === key}
         onClick={() => setRanking(key)}>{label}</button>)}
     </div>
-    {rows?.length ? <Table label="주도 종목" columns={['종목', '등락률', '추정 거래대금']} numericColumns={[1, 2]}>
+    {rows?.length ? <Table label="주도 종목" columns={['종목', '등락률', movers.turnover_basis === 'ACTUAL' ? '거래대금' : '추정 거래대금']} numericColumns={[1, 2]}>
       {rows.map(stock => <tr key={stock.symbol}>
         <td>{stock.name} <span className="muted mono">{stock.symbol}</span></td>
         <td><Pnl value={stock.change_pct} format={percent} /></td>
@@ -78,6 +78,7 @@ function DomesticMarket({ item }: { item: Briefing }) {
   if (!overview?.present) return themes && <Panel title={marketTitles[item.phase]}>{themes}</Panel>
   const flows = marketKeys.filter(key => overview.investor_flow[key])
   return <Panel title={marketTitles[item.phase]} actions={<span className="muted">{overview.session} 거래일 · {kst(overview.as_of)} KST 관측</span>}>
+    {item.distribution?.present && item.distribution.delayed && <Badge>KRX 20분 지연</Badge>}
     <div className="market-indices">
       {marketKeys.map(key => {
         const index = overview[key]
@@ -87,7 +88,8 @@ function DomesticMarket({ item }: { item: Briefing }) {
             {index.as_of && <time className="muted" dateTime={index.as_of}>{kst(index.as_of).slice(-5)} KST 시세</time>}
           </div>
           <div className="cluster"><strong>{numeric(index.value)}</strong><Pnl value={index.change_pct} format={percent} /></div>
-          <div className="cluster muted">종목 평균 <Pnl value={index.equal_avg_pct} format={percent} emptyText="자료 없음" /></div>
+          <div className="cluster muted">종목 평균 {index.stock_count != null && <span>({numeric(index.stock_count)}종목)</span>}
+            <Pnl value={index.equal_avg_pct} format={percent} emptyText="자료 없음" /></div>
         </div>
       })}
     </div>
@@ -117,8 +119,13 @@ function Breadth({ item }: { item: Briefing }) {
   const max = Math.max(1, ...dist.buckets.map(row => row.count))
   return <Panel title="등락률 분포" actions={<span className="muted">{dist.session !== dayOf(item) && '직전 거래일 · '}{dist.session} 기준</span>}>
     <div className="cluster">
-      <strong>{item.intraday_snapshot?.present ? '관측 종목 평균' : '전 종목 평균'} <Pnl value={dist.equal_weight_avg_pct} format={percent} /></strong>
+      {dist.delayed && <Badge>KRX 20분 지연</Badge>}
+      <strong>{(dist.source ? dist.source === 'INTRADAY_SAMPLE' : item.intraday_snapshot?.present) ? '관측 종목 평균' : '전 종목 평균'} <Pnl value={dist.equal_weight_avg_pct} format={percent} /></strong>
       <span className="muted">동일가중 · 비교 가능 {numeric(dist.up + dist.flat + dist.down)}종목</span>
+      {dist.kospi_count != null && dist.kosdaq_count != null &&
+        <span className="muted">코스피 {numeric(dist.kospi_count)} · 코스닥 {numeric(dist.kosdaq_count)}</span>}
+      {dist.coverage_pct != null && dist.universe_count != null &&
+        <span className="muted">수집률 {dist.coverage_pct}% ({numeric(dist.up + dist.flat + dist.down)}/{numeric(dist.universe_count)})</span>}
     </div>
     <div className="market-buckets">
       {dist.buckets.map(({ label, count }, index) => <div key={label} className="market-bucket">
@@ -247,7 +254,8 @@ function Detail({ item }: { item: Briefing }) {
   </Panel>
   const previous = !!item.theme_summary?.present && item.theme_summary.session !== dayOf(item)
   const map = item.theme_summary?.present && <ThemeMap data={item.theme_summary}
-    title={close ? '오늘 테마맵' : '지금 테마맵'} previous={previous}
+    title={intraday && previous ? '직전 거래일 테마맵' : close ? '오늘 테마맵' : '지금 테마맵'} previous={previous}
+    delayed={item.theme_summary.delayed}
     live={intraday && !previous && !!item.intraday_snapshot?.present} />
   const extras = [
     !close && glance,

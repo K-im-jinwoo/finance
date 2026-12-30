@@ -16,13 +16,15 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
+from urllib.parse import urlsplit
 from urllib.request import build_opener
 from pathlib import Path
 import sqlite3
 
 from .backtest import SWING_POLICY
 from .briefing_feeds import (
-    SessionPrices, clean_market_overview, clean_us_market, collect_kr_flow, collect_sectors, collect_us_market,
+    SessionPrices, clean_market_overview, clean_us_market, collect_kr_flow, collect_krx_market_prices,
+    collect_sectors, collect_us_market,
 )
 from .briefing_themes import build_theme_dictionary, expand_related, summarize_themes
 from .daytrade.contracts import KST
@@ -30,7 +32,7 @@ from .daytrade.ledger import APPLICATION_ID as DAYTRADE_ID, isolated_path
 from .daytrade.service_runtime import NoRedirect
 from .identifiers import is_korean_security_symbol
 from .news_cost import NewsApiBudget
-from .news_discovery import _matches
+from .news_discovery import _matches, _NOISE
 from .providers.http import AuthenticationError, ProviderError, RateLimitError, get_json
 from .providers.news import NaverNewsClient
 from .research_data import ResearchData
@@ -136,7 +138,15 @@ def _profiles(db, cutoff):
     return profiles
 
 
-def _daily(db, cutoff, names):
+def _is_briefing_common(symbol, security):
+    if not is_korean_security_symbol(symbol):
+        return False
+    if security.get("market") and security["market"] not in ("KOSPI", "KOSDAQ"):
+        return False
+    return security.get("company_kind") != "FUND" and security.get("asset_type") in (None, "COMMON")
+
+
+def _daily(db, cutoff, names, securities):
     days = db.execute("""
         SELECT DISTINCT trade_date FROM ohlcv WHERE trade_date<=? ORDER BY trade_date DESC
     """, (cutoff.astimezone(KST).date().isoformat(),))
@@ -156,6 +166,8 @@ def _daily(db, cutoff, names):
         for symbol, observed, raw in rows:
             if not is_korean_security_symbol(symbol) or not _known(observed, cutoff):
                 continue
+            if securities and (symbol not in securities or not _is_briefing_common(symbol, securities[symbol])):
+                continue
             version = datetime.fromisoformat(observed)
             if symbol in versions and version < versions[symbol]:
                 continue
@@ -168,7 +180,7 @@ def _daily(db, cutoff, names):
             if len(prices) == 2:
                 break
     sessions = list(prices)
-    movers = {"session": None, "gainers": [], "losers": [], "turnover": []}
+    movers = {"session": None, "gainers": [], "losers": [], "turnover": [], "turnover_basis": "ESTIMATED"}
     if not sessions:
         return {}, movers, {}, {}, {}
     current = prices[sessions[0]]
@@ -199,7 +211,39 @@ def _daily(db, cutoff, names):
     return info, movers, stocks, changes, prices
 
 
-def _distribution(changes, session):
+def _common_krx_rows(feed, securities):
+    rows = {}
+    for symbol, row in feed.get("rows", {}).items():
+        if symbol in securities:
+            if not _is_briefing_common(symbol, securities[symbol]):
+                continue
+        elif ("SPAC" in row.get("sector_type", "").upper() or "스팩" in row["name"]
+              or not symbol.endswith("0")):
+            continue
+        rows[symbol] = row
+    return rows
+
+
+def _representative(base, observed, securities):
+    if len(base) <= 10:
+        return bool(observed)
+    if len(observed) * 2 < len(base):
+        return False
+    totals = Counter(securities.get(s, {}).get("market") for s in base)
+    counts = Counter(securities.get(s, {}).get("market") for s in observed)
+    return not (totals["KOSPI"] and totals["KOSDAQ"]) or all(
+        4 * counts[key] >= totals[key] for key in ("KOSPI", "KOSDAQ"))
+
+
+def _current_movers(stocks, changes, session, *, actual=False):
+    ranked = sorted(changes, key=changes.get, reverse=True)
+    return {"session": session, "gainers": [stocks[s] for s in ranked[:5] if changes[s] > 0],
+            "losers": [stocks[s] for s in reversed(ranked[-5:]) if changes[s] < 0],
+            "turnover": sorted(stocks.values(), key=lambda row: -row["turnover"])[:5] if actual else [],
+            "turnover_basis": "ACTUAL" if actual else "ESTIMATED"}
+
+
+def _distribution(changes, session, securities, universe_count, source):
     if not changes:
         return {"present": False}
     counts = [0] * len(BUCKETS)
@@ -207,7 +251,11 @@ def _distribution(changes, session):
         bucket = (0 if pct >= 10 else 1 if pct >= 5 else 2 if pct > 0 else 3 if pct == 0
                   else 4 if pct > -5 else 5 if pct > -10 else 6)
         counts[bucket] += 1
+    markets = Counter(securities.get(s, {}).get("market") for s in changes)
     return {"present": True, "session": session, "up": sum(counts[:3]), "flat": counts[3],
+            "kospi_count": markets["KOSPI"], "kosdaq_count": markets["KOSDAQ"], "source": source,
+            "delayed": source == "KRX_DELAYED", "universe_count": universe_count,
+            "coverage_pct": round(100 * len(changes) / universe_count, 1),
             "down": sum(counts[4:]), "equal_weight_avg_pct": round(float(sum(changes.values()) / len(changes)), 2),
             "buckets": [{"label": label, "count": count} for label, count in zip(BUCKETS, counts)]}
 
@@ -311,6 +359,13 @@ def _recent(db, cutoff, names):
     return {"news": latest(news, None), "filings": latest(filings, 10)}
 
 
+_FINANCE_NEWS = re.compile(r"코스피|코스닥|증시|주가|환율|국채|선물|금리|수출|관세")
+_OTHER_NEWS = re.compile(r"탄핵|구속영장|공천|선거법|프로야구|K리그|대선|총선|살인|폭행|축구|농구", re.I)
+_INDUSTRY_NEWS = re.compile(
+    r"주식|증권|거래소|반도체|공급망|배터리|2차전지|이차전지|방산|조선|바이오|제약|자동차|원전|로봇|산업"
+    r"|나스닥|뉴욕증시|실적|영업이익|매출|수주|투자자|상장|순매수|순매도|특징주|관련주|상한가|하한가")
+
+
 def _live_news(leaders, protected, names=None, saved_news=()):
     """Reserve once for the entire batch. No credential or ledger creation."""
     from .research_cli import _credential
@@ -319,7 +374,7 @@ def _live_news(leaders, protected, names=None, saved_news=()):
     master.update(names or {})
     ranked = list(dict.fromkeys(row["name"] for row in leaders
                                 if row["name"] != row["symbol"] and row["name"] not in discovery))
-    queries = [*discovery, *ranked[:2]]
+    queries = [*ranked[:2], *discovery]
     saved = Counter(row["symbol"] for row in saved_news if row["symbol"])
     candidates = [master[symbol] for symbol, _ in saved.most_common()
                   if symbol in master and master[symbol] != symbol and master[symbol] not in queries]
@@ -345,7 +400,7 @@ def _live_news(leaders, protected, names=None, saved_news=()):
                 continue
             for article in page.articles:
                 title = _text(article.title, 200)
-                if not title or article.published_at > article.observed_at:
+                if not title or any(word in title for word in _NOISE) or article.published_at > article.observed_at:
                     continue
                 lowered = title.casefold()
                 matches = {code: name for code, name in master.items()
@@ -353,10 +408,21 @@ def _live_news(leaders, protected, names=None, saved_news=()):
                 if query not in discovery and query not in matches.values():
                     continue
                 symbol, name = next(iter(matches.items())) if len(matches) == 1 else ("", "시장")
-                entries.append({"symbol": symbol, "name": name, "title": title,
-                                "summary": _text(article.description, 300),
-                                "published_at": article.published_at.isoformat(),
-                                "observed_at": article.observed_at.isoformat()})
+                if not symbol and query in discovery and not _FINANCE_NEWS.search(title):
+                    if _OTHER_NEWS.search(title) or not (matches or _INDUSTRY_NEWS.search(title)):
+                        continue
+                entry = {"symbol": symbol, "name": name, "title": title,
+                         "summary": _text(article.description, 300),
+                         "published_at": article.published_at.isoformat(),
+                         "observed_at": article.observed_at.isoformat()}
+                url = _text(getattr(article, "url", ""), 500)
+                try:
+                    parts = urlsplit(url)
+                    if parts.scheme in ("http", "https") and parts.hostname and not re.search(r"\s", url):
+                        entry["url"] = url
+                except ValueError:
+                    pass
+                entries.append(entry)
     except (ProviderError, HTTPException, OSError, ValueError, OverflowError, RecursionError):
         pass
     return entries
@@ -389,13 +455,17 @@ def _today(rows, day):
     return [row for row in rows if datetime.fromisoformat(row["published_at"]).astimezone(KST).date() == day]
 
 
+_KEYWORD_STOP = set(("오늘 특징주 속보 종합 마감 기자 오전 오후 뉴스 증시 관련 코스피 코스닥 상승 하락 급등 급락 강세 약세 "
+                     "장중 개장 출발 전망 영향 관련주 수혜주 상한가 하한가 종목 주가 시장 국내 거래 대비 기록 돌파 지속 확대 축소").split())
+
+
 def _keywords(news):
     """Rank words by distinct headlines and retain an actual supporting snippet."""
     counts, examples = Counter(), {}
     for row in news:
         words = re.findall(r"[가-힣A-Za-z][가-힣A-Za-z0-9]{1,23}", row["title"])
         for word in dict.fromkeys(words):
-            if word in ("오늘", "특징주", "속보", "종합", "마감", "기자", "오전", "오후", "뉴스", "증시", "관련"):
+            if word in _KEYWORD_STOP:
                 continue
             counts[word] += 1
             examples.setdefault(word, row)
@@ -635,12 +705,19 @@ def _market_feeds(db, phase, cutoff, live, daily_session, securities, changes, *
         for key in ("foreign_top_buys", "institution_top_buys", "dual_buys"):
             if not kr[key] and row[key]:
                 kr[key] = row[key]
-    if kr["present"] and kr["session"] == daily_session:
+    if kr["present"]:
         for market in ("kospi", "kosdaq"):
+            if market not in kr:
+                continue
+            if kr["session"] != daily_session:
+                kr[market]["equal_avg_pct"] = None
+                kr[market].pop("stock_count", None)
+                continue
             rates = [rate for symbol, rate in changes.items()
                      if securities.get(symbol, {}).get("market") == market.upper()]
-            if market in kr and rates:
+            if rates:
                 kr[market]["equal_avg_pct"] = round(float(sum(rates) / len(rates)), 2)
+                kr[market]["stock_count"] = len(rates)
     return {"us_market": us, "market_overview": kr}
 
 
@@ -677,8 +754,12 @@ def _issue_stock(row, stocks):
 def _fallback(evidence, stocks, issue_stocks):
     sources, movers = evidence["sources"], evidence["movers"]
     daily = sources["ohlcv"]
+    today = datetime.fromisoformat(evidence["as_of"]).astimezone(KST).date().isoformat()
+    prior = movers["session"] and movers["session"] < today
+    basis = f"{daily['trade_date']} 기준 · " if prior else ""
+    turnover_label = "거래대금" if movers.get("turnover_basis") == "ACTUAL" else "추정 거래대금"
     leaders, highlights = {}, []
-    for key, label in (("gainers", "상승률"), ("turnover", "추정 거래대금"), ("losers", "하락률")):
+    for key, label in (("gainers", "상승률"), ("turnover", turnover_label), ("losers", "하락률")):
         if movers[key]:
             row = movers[key][0]
             leaders[row["symbol"]] = _issue_stock(row, stocks)
@@ -693,8 +774,11 @@ def _fallback(evidence, stocks, issue_stocks):
         issues.append({"title": "08:30 프리마켓", "detail": pre["summary"],
                        "stocks": list(pre["leaders"])})
     if highlights:
-        title = " · ".join(highlights)
-        if intraday.get("present"):
+        title = basis + " · ".join(highlights)
+        if evidence["distribution"].get("source") in ("KRX_DELAYED", "KRX_EOD"):
+            label = "KRX 20분 지연 시세" if evidence["distribution"]["delayed"] else "KRX 확정 종가"
+            detail = f"{movers['session']} {label}와 실제 거래대금 기준입니다."
+        elif intraday.get("present") and not prior:
             detail = f"12:00 장중 · {intraday['base_session']} 종가 대비 {intraday['summary']}"
         else:
             detail = f"{daily['trade_date']} 일봉 기준입니다. "
@@ -757,12 +841,16 @@ def _fallback(evidence, stocks, issue_stocks):
                if dist["present"] else "등락 비교 자료 없음")
     news_today = _today(sources["news"], datetime.fromisoformat(evidence["as_of"]).astimezone(KST).date())
     glance = [market_lines[0] if market_lines else breadth,
-              market_lines[1] if len(market_lines) > 1 else highlights[0] if highlights else "주도 종목 자료 없음",
+              market_lines[1] if len(market_lines) > 1 else basis + highlights[0] if highlights else "주도 종목 자료 없음",
               news_today[0]["title"] if news_today else NO_NEWS]
     if pre.get("present"):
         glance[1] = "08:30 프리마켓 · " + pre["summary"]
     elif intraday.get("present"):
         glance[1] = "12:00 장중 · " + intraday["summary"]
+    if prior and highlights:
+        glance[0] = basis + highlights[0]
+        if glance[1] == glance[0]:
+            glance[1] = breadth
     summary = [f"{issue['title']}\n{issue['detail']}" for issue in issues]
     if NO_NEWS in glance:
         notes.append(NO_NEWS)
@@ -805,7 +893,8 @@ def _hermes(binary, profile, evidence, *, correction="", deadline=None):
 뉴스가 없는 종목은 원인을 지어내지 말고 '{NO_NEWS}'라고 적으세요.
 정확한 등락률·시각·거래대금은 화면 카드가 표시합니다. issues.detail·checkpoints·summary에서는 숫자를 반복 나열하지 말고 시장 흐름·이슈 배경·관련주(symbol) 중심으로 간결하게 쓰세요.
 """ + """KST 기준일과 각 자료의 관측 시각을 지키고, 전일 자료를 오늘 수치처럼 쓰지 마세요.
-합성 보고서는 제외하고 일봉 기준일과 추정 거래대금(종가×거래량)을 구분하세요.
+합성 보고서는 제외하고 일봉 등락률에는 기준일을 적으세요. 실제 거래대금과 추정 거래대금(종가×거래량)을 구분하세요.
+KRX 20분 지연 통계와 12:00 관측 표본을 구분하세요.
 근거 목록 외 임의 수치·방향 오기입 금지. 정확한 소수점과 근거 표기를 지키세요.
 기사 수치는 '기사에 따르면' 뒤에 원문 그대로 인용하고 현재 시세와 구분하세요.
 등락률을 쓸 때는 같은 문장 안에 근거에 나온 종목·지수·테마 이름을 그대로 붙이세요.
@@ -1014,9 +1103,24 @@ def _quoted_news(clause, quotes):
     return False
 
 
+_TODAY_OR_LIVE = re.compile(r"오늘|당일|현재|지금|실시간|금일|장중|장전|시간외")
+_OBSERVED_CLAIM = re.compile(r"12:00|12시|정오|실시간|관측")
+_DELAYED_CLAIM = re.compile(r"지연|KRX", re.I)
+
+
+def _uses_observation(segment, preceding="", default_observed=False):
+    """The nearest explicit source applies until a comma segment changes it."""
+    for text in (segment, *reversed(preceding.split(","))):
+        if _DELAYED_CLAIM.search(text):
+            return False
+        if _OBSERVED_CLAIM.search(text):
+            return True
+    return default_observed
+
+
 def _prior_daily_claim(clause, session):
     """A comparison baseline does not date the return itself."""
-    if re.search(r"오늘|당일|현재|지금|실시간|금일|장중|장전|시간외", clause):
+    if _TODAY_OR_LIVE.search(clause):
         return False
     day = date.fromisoformat(session)
     label = rf"(?<!\d)(?:{session}(?!\d)|0?{day.month}월\s*0?{day.day}일)"
@@ -1029,7 +1133,8 @@ def _prior_daily_claim(clause, session):
     return "마감" not in clause or bool(re.match(r"\s*(?:일봉|종가)", tail) or re.fullmatch(label, marker[0]))
 
 
-def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=None, failure=None):
+def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=None, failure=None,
+                observed_rates=None, delayed_source=False, observed_stocks=None):
     started = monotonic() if started is None else started
     issue_index = None
 
@@ -1057,7 +1162,16 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
     movers = evidence.get("movers", {})
     session = movers.get("session")
     as_of = evidence.get("as_of")
-    prior_session = session and as_of and session < datetime.fromisoformat(as_of).astimezone(KST).date().isoformat()
+    today = datetime.fromisoformat(as_of).astimezone(KST).date().isoformat() if as_of else None
+    prior_session = session and today and session < today
+    observed_rates = observed_rates or {}
+    current_symbols = set(observed_rates)
+    for key in ("pre_market", "intraday_snapshot", "after_hours"):
+        section = evidence.get(key, {})
+        if section.get("present"):
+            for group in ("leaders", "tracked"):
+                current_symbols.update(row["symbol"] for row in section.get(group, []))
+    prior_only_symbols = known.keys() - current_symbols if prior_session else set()
     daily_rates = {row["symbol"]: row.get("change_pct") for key in ("gainers", "losers", "turnover")
                    for row in movers.get(key, [])}
     cutoff = datetime.fromisoformat(as_of) if as_of else None
@@ -1068,22 +1182,32 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
                       and -100 < row["prev_pct"] <= 10000}
     names = {row["name"]: symbol for symbol, row in known.items() if row["name"] != symbol}
     market_rates = {}
+    prior_only_market_labels = {}
+    overview_session = evidence["market_overview"].get("session")
     for key, label in (("kospi", "코스피"), ("kosdaq", "코스닥")):
         index = evidence["market_overview"].get(key, {})
         market_rates[label] = market_rates[key.upper()] = index.get("change_pct")
         market_rates[label + " 종목 평균"] = index.get("equal_avg_pct")
+        if overview_session and today and overview_session < today:
+            prior_only_market_labels.update(dict.fromkeys((label, key.upper(), label + " 종목 평균"), overview_session))
     for key in ("indices", "featured"):
         for row in evidence["us_market"].get(key, []):
             market_rates[row["name"]] = row["change_pct"]
             market_rates[row.get("symbol") or row["code"]] = row["change_pct"]
+    theme_session = evidence["theme_summary"].get("session")
     for key in ("strong_themes", "weak_themes", "theme_map"):
         for row in evidence["theme_summary"].get(key, []):
             market_rates[row["theme"]] = row["avg_change_pct"]
+            if theme_session and today and theme_session < today:
+                prior_only_market_labels[row["theme"]] = theme_session
+    dist_session = evidence["distribution"].get("session")
+    if dist_session and today and dist_session < today:
+        prior_only_market_labels.update(dict.fromkeys(("전 종목 평균", "관측 종목 평균"), dist_session))
     market_rates["전 종목 평균"] = market_rates["관측 종목 평균"] = evidence["distribution"].get("equal_weight_avg_pct")
     labels = [_CODE.pattern, *map(re.escape, sorted(names.keys() | market_rates.keys(), key=len, reverse=True))]
     mentions = re.compile("|".join(labels))
 
-    def valid(value, limit, field):
+    def valid(value, limit, field, default_observed=False):
         if (not isinstance(value, str) or not value.strip() or len(value) > limit
                 or re.search(r"[\x00\x1b\ud800-\udfff]", value)):
             return reject(field)
@@ -1101,11 +1225,20 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
             references = list(mentions.finditer(clause))
             previous = 0
             for rate in _PERCENT.finditer(clause):
+                # Search outside the rate so a thousands separator stays inside its segment.
+                left = clause.rfind(",", 0, rate.start()) + 1
+                right = clause.find(",", rate.end())
+                segment = clause[left:right if right >= 0 else len(clause)]
+                date_context = clause[:rate.end()]
+                current_claim = _TODAY_OR_LIVE.search(segment) or _TODAY_OR_LIVE.search(date_context)
                 prefix = clause[previous:rate.start()]
                 previous = rate.end()
                 suffix = clause[previous:]
                 number = _percent_value(rate)
                 metric, suffix = _breadth_metric(prefix, suffix)
+                if (metric in ("상승", "하락", "보합") and dist_session and today
+                        and dist_session < today and current_claim and not _prior_daily_claim(segment, dist_session)):
+                    return reject(field, "stale_rate_claim", metric)
                 if metric and references:
                     return reject(field, "mixed_reference", metric, actual=float(number))
                 if metric:
@@ -1118,7 +1251,10 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
                 reference = next((m for m in reversed(references) if m.end() <= rate.start()), references[0])
                 symbol = names.get(reference[0], reference[0])
                 actual = known[symbol]["change_pct"] if symbol in known else market_rates.get(symbol)
-                if prior_session and symbol in daily_rates and _prior_daily_claim(clause, session):
+                if delayed_source and _uses_observation(segment, clause[:left], default_observed):
+                    actual = observed_rates.get(symbol) if symbol in known else None
+                elif (prior_session and symbol in daily_rates
+                      and (_prior_daily_claim(segment, session) or _prior_daily_claim(date_context, session))):
                     actual = daily_rates[symbol]
                 context = clause[reference.end():rate.start()] if reference.end() <= rate.start() else prefix
                 direction = _ARROW.split(context.split(",")[-1])[-1]
@@ -1126,6 +1262,11 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
                         and _premarket_claim(prefix)
                         and _matches_rate(rate, Decimal(str(previous_rates[symbol])), suffix, direction)):
                     continue
+                if current_claim:
+                    if symbol in prior_only_symbols and not _prior_daily_claim(segment, session):
+                        return reject(field, "stale_rate_claim", "stock")
+                    if symbol in prior_only_market_labels and not _prior_daily_claim(segment, prior_only_market_labels[symbol]):
+                        return reject(field, "stale_rate_claim", "market")
                 if actual is None or not _matches_rate(rate, Decimal(str(actual)), suffix, direction):
                     return reject(field, "rate_mismatch", "stock" if symbol in known else "market",
                                   actual, float(number))
@@ -1154,15 +1295,20 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
     def validate_issue(issue):
         if not isinstance(issue, dict) or not isinstance(issue.get("stocks", []), list):
             return reject("issues")
-        if not valid(issue.get("title"), 300, "issues.title") or not valid(issue.get("detail"), 1000, "issues.detail"):
+        if not valid(issue.get("title"), 300, "issues.title"):
+            return None
+        default_observed = _uses_observation(issue["title"])
+        if not valid(issue.get("detail"), 1000, "issues.detail", default_observed):
             return None
         related = []
         for item in issue.get("stocks", []):
             if not isinstance(item, dict) or not isinstance(item.get("symbol"), str) or item["symbol"] not in known:
                 return reject("issues.stocks", "unknown_symbol", "stock")
             related.append(item["symbol"])
+        live_issue = delayed_source and _uses_observation(issue["detail"], default_observed=default_observed)
+        badges = observed_stocks if live_issue and observed_stocks else issue_stocks or known
         return {"title": issue["title"], "detail": issue["detail"],
-                "stocks": [_issue_stock(known[s], issue_stocks or known) for s in dict.fromkeys(related)][:5]}
+                "stocks": [_issue_stock(known[s], badges) for s in dict.fromkeys(related)][:5]}
 
     clean = []
     for issue_index, issue in enumerate(issues):
@@ -1194,8 +1340,36 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
         db.execute("BEGIN")
         securities = _securities(db, cutoff)
         names = {s: _text(row.get("name"), 64) or s for s, row in securities.items()}
-        sources["ohlcv"], movers, stocks, changes, closes = _daily(db, cutoff, names)
+        sources["ohlcv"], movers, stocks, changes, closes = _daily(db, cutoff, names, securities)
         snapshot = SessionPrices(phase, cutoff, closes)
+    today = cutoff.astimezone(KST).date()
+    day = today.isoformat()
+    automatic = as_of is None and live_feeds == "auto"
+    source = "OHLCV"
+    universe_count = len(stocks)
+    # The close comparison uses the prior daily close, not the after-hours baseline.
+    comparison_base = snapshot.base_day if phase == "INTRADAY" else sources["ohlcv"].get("previous_date")
+    if automatic and (phase == "INTRADAY" or (phase == "CLOSE" and movers["session"] != day)):
+        feed = collect_krx_market_prices(day, phase=phase, clock=lambda: datetime.now(timezone.utc))
+        rows = _common_krx_rows(feed, securities) if feed.get("present") and feed.get("session") == day else {}
+        master_common = {s: row for s, row in securities.items() if _is_briefing_common(s, row)}
+        reference_base = master_common if len(master_common) > len(stocks) else stocks
+        if rows and _representative(reference_base, rows, securities):
+            untraded = _common_krx_rows({"rows": feed.get("untraded_rows", {})}, securities)
+            universe_count = max(len(stocks), len(master_common), len(rows) + len(untraded))
+            source = feed["source"]
+            changes = {s: row["change_pct"] for s, row in rows.items()}
+            stocks = {}
+            for symbol, row in rows.items():
+                names[symbol] = row["name"]
+                securities[symbol] = {**securities.get(symbol, {}), "market": row["market"], "name": row["name"]}
+                stocks[symbol] = {"symbol": symbol, "name": row["name"], "change_pct": round(float(changes[symbol]), 2),
+                                  "turnover": row["turnover"]}
+            movers = _current_movers(stocks, changes, day, actual=True)
+            if phase == "CLOSE":
+                comparison_base = sources["ohlcv"].get("trade_date")
+                snapshot.set_base(day, {s: row["close"] for s, row in rows.items()})
+    with _readonly(stock_db) as db:
         snapshot.read_stock(db)
     if daytrade_root is not None:
         daytrade = _daytrade(daytrade_root, cutoff, snapshot)
@@ -1203,36 +1377,37 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
             sources["daytrade"] = daytrade
     with _readonly(store.path) as db:
         morning = _morning(db, cutoff) if phase != "PRE_MARKET" else {}
-    # The close comparison uses the prior daily close, not the after-hours baseline.
-    comparison_base = snapshot.base_day if phase == "INTRADAY" else sources["ohlcv"].get("previous_date")
     live_news = []
     live = {}
     sectors = {}
-    if as_of is None and live_feeds == "auto":
-        priorities = _followup(morning, {}, None, cutoff.astimezone(KST).date(), comparison_base)
-        snapshot.collect(toss_fetch, [row["symbol"] for row in priorities + movers["turnover"] + movers["gainers"]])
-        if phase == "PRE_MARKET":
-            live["us_market"] = collect_us_market(cutoff)
-        live["market_overview"] = collect_kr_flow(cutoff, phase, movers["session"], clock=lambda: datetime.now(timezone.utc))
-        sectors = collect_sectors(movers["session"])
+    if automatic:
+        priorities = _followup(morning, {}, None, today, comparison_base)
+        priority = [row["symbol"] for row in priorities + movers["turnover"] + movers["gainers"] + movers["losers"]]
+        limit = 200 if phase == "CLOSE" or source in ("KRX_DELAYED", "KRX_EOD") else 4000
+        snapshot.collect(toss_fetch, priority, max_symbols=limit)
     current = snapshot.changes()
     rising = sorted((s for s in current if current[s] > 0), key=current.get, reverse=True)
     observed = {s: {"symbol": s, "name": names.get(s, s), "change_pct": round(float(pct), 2)}
                 for s, pct in current.items()}
+    if phase == "INTRADAY" and source == "OHLCV" and _representative(snapshot.base, observed, securities):
+        stocks, changes = observed, current
+        source = "INTRADAY_SAMPLE"
+        universe_count = len(snapshot.base)
+        movers = _current_movers(stocks, changes, day)
+    if automatic:
+        if phase == "PRE_MARKET":
+            live["us_market"] = collect_us_market(cutoff)
+        live["market_overview"] = collect_kr_flow(cutoff, phase, movers["session"], clock=lambda: datetime.now(timezone.utc))
+        sectors = collect_sectors(movers["session"])
     if as_of is None and fetch_live_news:
         with _readonly(store.path) as db:
             saved_news = _recent(db, cutoff, names)["news"]
-        leaders = [observed[s] for s in rising[:1]] + movers["gainers"][:1] + movers["turnover"][:1]
-        leaders += [observed[s] for s in rising[1:4]] + movers["gainers"][1:] + movers["turnover"][1:]
+        leaders = movers["gainers"][:1] + movers["turnover"][:1] + movers["gainers"][1:] + movers["turnover"][1:]
+        if phase == "PRE_MARKET" or movers["session"] != day:
+            leaders = [observed[s] for s in rising[:4]] + leaders
         live_news = _live_news(leaders, (stock_db, research_db), names, saved_news)
     if live or live_news:
         cutoff = validate_analysis_time(datetime.now(timezone.utc))
-    today = cutoff.astimezone(KST).date()
-    if phase == "INTRADAY" and observed:
-        stocks, changes = observed, current
-        falling = sorted((s for s in changes if changes[s] < 0), key=changes.get)
-        movers = {"session": today.isoformat(), "gainers": [stocks[s] for s in rising[:5]],
-                  "losers": [stocks[s] for s in falling[:5]], "turnover": []}
     with _readonly(store.path) as db:
         db.execute("BEGIN")
         profiles = _profiles(db, cutoff)
@@ -1256,27 +1431,35 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
         for leader in section["leaders"]:
             if "description" in observed[leader["symbol"]]:
                 leader["description"] = observed[leader["symbol"]]["description"]
-    issue_stocks = {**stocks, **observed} if phase == "PRE_MARKET" else stocks.copy()
+    use_observed = phase == "PRE_MARKET" or (phase == "INTRADAY" and session != day)
+    issue_stocks = {**stocks, **observed} if use_observed else stocks.copy()
     for symbol, profile in dictionary.items():
         if profile and symbol not in issue_stocks:
             issue_stocks[symbol] = {"symbol": symbol, "name": names.get(symbol, symbol), **profile}
     # A headline published today must not inherit yesterday's daily return.
-    headline_prices = observed if phase == "PRE_MARKET" else stocks if session == today.isoformat() else {}
+    headline_prices = observed if use_observed else stocks if session == day else {}
+    delayed_source = source == "KRX_DELAYED"
+    followup_stocks = observed if delayed_source else stocks
     evidence = {"contract": CONTRACT, "phase": phase, "as_of": cutoff.isoformat(),
                 "movers": movers, "sources": sources, "schedule": schedule, **feeds,
                 snapshot.key: section,
                 "theme_summary": summarize_themes(stocks, changes, session),
-                "distribution": _distribution(changes, session),
+                "distribution": _distribution(changes, session, securities, universe_count, source),
                 "upper_limits": _upper_limits(changes, stocks, session, reasons),
                 "news_keywords": _keywords(today_news),
                 "disclosures_news": _headlines(today_news, filings, headline_prices),
-                "issue_followup": _followup(morning, stocks, session, today, comparison_base)}
+                "issue_followup": _followup(morning, followup_stocks, session, today, comparison_base)}
+    if evidence["theme_summary"]["present"]:
+        evidence["theme_summary"]["delayed"] = source == "KRX_DELAYED"
     commentary = None
     reports = [sources[key] for key in ("unified_report", "swing_report")
                if sources[key]]
     groups = [sources["news"], sources["filings"], *(report["picks"] for report in reports)]
     groups.extend(movers[key] for key in ("gainers", "losers", "turnover"))
     groups.extend((evidence["issue_followup"], evidence["disclosures_news"], section.get("leaders", [])))
+    if delayed_source:
+        for leader in section.get("leaders", []):
+            issue_stocks.setdefault(leader["symbol"], {**leader, "change_pct": None})
     for key in ("strong_themes", "weak_themes", "theme_map"):
         groups.append([stocks[tile["leader_symbol"]] for tile in evidence["theme_summary"].get(key, [])])
     for key in ("foreign_top_buys", "institution_top_buys", "dual_buys"):
@@ -1297,6 +1480,7 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
                 deadline = started + 147  # Reserve up to three seconds for _stop().
                 correction = ""
                 prompt_evidence = _prompt_evidence(evidence)
+                observed_rates = {s: row["change_pct"] for s, row in observed.items()}
                 for attempt in (1, 2):
                     if deadline - monotonic() < 15:
                         break
@@ -1308,7 +1492,8 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
                         break
                     failure = {}
                     commentary = _commentary(response, known, evidence, issue_stocks, attempt=attempt,
-                                             started=started, failure=failure)
+                                             started=started, failure=failure, observed_rates=observed_rates,
+                                             delayed_source=delayed_source, observed_stocks=observed if delayed_source else None)
                     if commentary:
                         break
                     correction = "{field} / {reason}".format(**failure)

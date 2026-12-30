@@ -13,7 +13,8 @@ from urllib.parse import unquote
 
 from stock_assistant.briefing_feeds import (
     US_FEATURED, US_INDICES, SessionPrices, clean_market_overview, clean_us_market, collect_kr_flow,
-    collect_krx_market_prices, collect_sectors, collect_us_market, parse_buys, parse_investors, parse_kr_index, parse_us_chart,
+    collect_krx_market_prices, collect_sectors, collect_themes, collect_us_market, parse_buys, parse_investors,
+    parse_kr_index, parse_us_chart,
 )
 from stock_assistant.daytrade import POLICY_VERSION
 from stock_assistant.daytrade.contracts import KST
@@ -21,7 +22,7 @@ from stock_assistant.daytrade.ledger import DaytradeLedger
 from stock_assistant.daytrade.market import QualityPolicy
 from stock_assistant.market_briefing import build_market_briefing, publish_market_briefing
 from stock_assistant.models import IntradayCandle, MarketQuote, OHLCV
-from stock_assistant.providers.http import AuthenticationError, JsonResponse, NetworkError
+from stock_assistant.providers.http import AuthenticationError, BinaryResponse, JsonResponse, NetworkError
 from stock_assistant.providers.toss import TOSS_SOURCE
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
@@ -64,6 +65,93 @@ def kr_fixture(url, *, query=None, form=None, timeout_seconds):
 
 
 class PublicFeedTests(unittest.TestCase):
+    def test_theme_pages_are_bounded_and_ignore_prices_unrelated_links_and_broken_groups(self):
+        listing = "".join(f'<a href="/sise/sise_group_detail.naver?type=theme&amp;no={i}">{name}</a>'
+                          for i, name in enumerate(("보안주(정보)", "원전", "HBM(고대역폭메모리)", "미분류",
+                                                    "전력기기", "건강기능식품", "게임", "조선", "SMR")))
+        listing = f'<table class="type_1"><tr><td>{listing}</td></tr></table>'
+        members = """<a href="/item/main.naver?code=123456">다른 종목</a>
+            <td class="name"><div><a href="/item/main.naver?code=0099A0">테스트</a></div></td>
+            <td class="name"><a href="/item/main.naver?code=999">오류</a></td>
+            <td class="name"><a href="https://example.invalid/item/main.naver?code=777777">외부</a></td>
+            <td class="number">1,234</td>"""
+        members = f'<table class="type_5"><tr>{members}</tr></table>'
+        fetch = Mock(side_effect=[BinaryResponse(200, listing.encode("cp949")), BinaryResponse(200, members.encode()),
+                                  TimeoutError(), BinaryResponse(200, members.encode()), BinaryResponse(503, b""),
+                                  NetworkError(), BinaryResponse(200, b"x" * 2_000_001)])
+        self.assertEqual(collect_themes(fetch=fetch), {"0099A0": ["정보보안", "HBM"]})
+        self.assertEqual(fetch.call_count, 7)
+        self.assertTrue(all(0 < call.kwargs["timeout_seconds"] <= 2 for call in fetch.call_args_list))
+        self.assertEqual([c.kwargs["query"]["no"] for c in fetch.call_args_list[1:]], ["0", "1", "2", "4", "5", "6"])
+        self.assertEqual(collect_themes(fetch=Mock(side_effect=TimeoutError())), {})
+        with patch("stock_assistant.briefing_feeds.monotonic", side_effect=[0, 0, 7]):
+            fetch = Mock(return_value=BinaryResponse(200, listing.encode()))
+            self.assertEqual(collect_themes(fetch=fetch), {})
+            fetch.assert_called_once()
+
+    @patch("stock_assistant.briefing_feeds.build_opener")
+    def test_optional_theme_transport_caps_reads_and_isolates_invalid_html(self, opener):
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.status = 200
+        response.read1.side_effect = [b"<![bogus]>", b""]
+        self.assertEqual(collect_themes(), {})
+        self.assertEqual(response.read1.call_count, 2)
+        self.assertTrue(all(0 < call.args[0] <= 65536 for call in response.read1.call_args_list))
+        response.read.assert_not_called()
+        request, = opener.return_value.open.call_args.args
+        self.assertEqual(request.full_url, "https://finance.naver.com/sise/theme.naver?page=1")
+        self.assertEqual(request.get_header("Accept"), "text/html")
+        self.assertFalse(any("naver-client" in key.lower() for key, _ in request.header_items()))
+
+    def test_theme_members_require_a_detail_table_and_a_complete_theme_link(self):
+        def link(code, label):
+            return f'<a href="/sise/sise_group_detail.naver?type=theme&amp;no={code}">{label}</a>'
+
+        def row(code):
+            return f'<tr><td class="name"><a href="/item/main.naver?code={code}">예시</a></td></tr>'
+
+        listing = (link(1, "게임") + '<table class="type_1 extra"><tr><td>'
+                   + link(2, "<span>HBM</span> 장비") + link(3, "정보<span>보안</span>")
+                   + link(4, "원전") + "</td></tr></table>")
+        group = ('<table class="sidebar">' + row("111111") + '</table><table class="type_5">'
+                 + row("222222") + '<tr><td><table>' + row("333333") + "</table></td></tr></table>" + row("444444"))
+        maintenance = ('<h1>서비스 점검</h1><table>' + row("555555") + '</table>'
+                       + '<aside><table class="type_5">' + row("666666") + '</table></aside>'
+                       + '<div id="aside"><div><table class="type_5">' + row("777777") + '</table></div></div>')
+        fetch = Mock(side_effect=[BinaryResponse(200, html.encode()) for html in (listing, group, maintenance)])
+        self.assertEqual(collect_themes(fetch=fetch), {"222222": ["정보보안"]})
+        self.assertEqual([c.kwargs["query"]["no"] for c in fetch.call_args_list[1:]], ["3", "4"])
+        fetch = Mock(return_value=BinaryResponse(200, link(1, "게임").encode()))
+        self.assertEqual(collect_themes(fetch=fetch), {})
+        fetch.assert_called_once()
+
+    @patch("stock_assistant.briefing_feeds.build_opener")
+    def test_theme_response_deadline_is_shared_across_slow_chunks(self, opener):
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.status = 200
+        elapsed = 0.0
+
+        def read_chunk(size):
+            nonlocal elapsed
+            elapsed += 1.5
+            self.assertLessEqual(elapsed, 6)
+            return b"<td>"
+
+        response.read1.side_effect = read_chunk
+        with patch("stock_assistant.briefing_feeds.monotonic", side_effect=lambda: elapsed):
+            self.assertEqual(collect_themes(), {})
+        self.assertEqual(response.read1.call_count, 4)
+        self.assertEqual(response.fp.raw._sock.settimeout.call_args.args, (1.5,))
+        opener.return_value.open.return_value.__exit__.assert_called_once()
+
+    @patch("stock_assistant.briefing_feeds.build_opener")
+    def test_theme_page_stops_reading_immediately_after_size_cap(self, opener):
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.status = 200
+        response.read1.side_effect = lambda size: b"x" * size
+        self.assertEqual(collect_themes(), {})
+        self.assertEqual(sum(call.args[0] for call in response.read1.call_args_list), 2_000_001)
+
     def test_krx_all_market_prices_filter_and_normalize_delayed_and_close_rows(self):
         row = dict(ISU_ABBRV="예시기업", SECT_TP_NM="일반", TDD_CLSPRC="12,345", FLUC_RT="-1.25",
                    ACC_TRDVOL="1,200", ACC_TRDVAL="14,000,100", MKTCAP="123,456,789")
@@ -349,6 +437,7 @@ class PublicFeedTests(unittest.TestCase):
 
 class FeedStorageTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("stock_assistant.market_briefing.collect_themes", return_value={}))
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)
@@ -495,6 +584,31 @@ class FeedStorageTests(unittest.TestCase):
     def _quote(self, n, price, at, received=None):
         self.repository.save_market_quotes([MarketQuote(
             f"{n:06}", Decimal(price), "KRW", at, received or at, TOSS_SOURCE)])
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_close_issues_and_expanded_peers_use_only_the_requested_price_window(self, hermes):
+        self._bars()
+        after = CLOSE.replace(hour=18, minute=0)
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for n, name in enumerate(("삼성전자", "SK하이닉스", "한미반도체"), 1):
+                db.execute("UPDATE securities SET payload_json=? WHERE symbol=?",
+                           (json.dumps(dict(name=name, market="KOSPI")), f"{n:06}"))
+                db.execute("UPDATE ohlcv SET payload_json=? WHERE symbol=? AND trade_date='2025-01-03'",
+                           (json.dumps(dict(close=102, volume=100)), f"{n:06}"))
+        self._quote(1, "107.10", after)
+        self._quote(2, "105.06", after)
+        hermes.return_value = dict(headline="관찰 종목", summary="장별 비교", checkpoints=["다음 거래일"],
+                                   issues=[dict(title=title, detail=detail, stocks=[dict(symbol="000001")])
+                                           for title, detail in (("시간외 HBM", "삼성전자 +5% 상승 마감"),
+                                                                 ("정규장 HBM", "삼성전자 +2% 상승"),
+                                                                 ("시간외 HBM", "삼성전자 +2% 상승"))])
+        result = build_market_briefing("close", as_of=CLOSE, **dict(self.options, ai_mode="hermes"))
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual(result["data_status"]["after_hours"], "OBSERVED")
+        self.assertEqual([issue["title"] for issue in result["issues"]], ["시간외 HBM", "정규장 HBM"])
+        self.assertEqual([[(s["name"], s["change_pct"]) for s in issue["stocks"]] for issue in result["issues"]],
+                         [[("삼성전자", 5), ("SK하이닉스", 3)],
+                          [("삼성전자", 2), ("SK하이닉스", 2), ("한미반도체", 2)]])
 
     def test_pre_to_noon_then_regular_close_and_after_hours_are_distinct(self):
         self._bars()

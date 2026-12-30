@@ -14,7 +14,8 @@ import subprocess
 
 from stock_assistant.backtest import SWING_POLICY
 from stock_assistant.market_briefing import (
-    _commentary, _keywords, _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
+    _commentary, _keywords, _live_news, _mentioned_symbols, _merge_news, build_market_briefing, normalize_phase,
+    publish_market_briefing,
 )
 from stock_assistant.models import OHLCV
 from stock_assistant.news_cost import NewsApiBudget, NewsCostBlocked
@@ -45,6 +46,7 @@ class PhaseTests(unittest.TestCase):
 
 class MarketBriefingTests(unittest.TestCase):
     def setUp(self):
+        self.themes = self.enterContext(patch("stock_assistant.market_briefing.collect_themes", return_value={}))
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -115,6 +117,541 @@ class MarketBriefingTests(unittest.TestCase):
             self.data.put("recent_archive_article", "005930", {"title": article,
                           "published_at": AS_OF.isoformat()}, observed_at=AS_OF)
         return {"phase": "close", "as_of": close}
+
+    def seed_theme_close(self):
+        at = AS_OF.replace(hour=15, minute=46)
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for i, (name, rate) in enumerate(zip(("강원에너지", "바이넥스", "광진실업", "지니언스", "파수AI", "라온시큐어"),
+                                                  (30, 29.99, 29.98, 15, 12, 9))):
+                symbol = str(100001 + i)
+                db.execute("INSERT INTO securities VALUES(?,?)",
+                           (symbol, json.dumps({"name": name, "sector": "일반서비스"})))
+                for day, close in (("2025-01-02", 10000), ("2025-01-03", 10000 + round(rate * 100))):
+                    db.execute("INSERT INTO ohlcv VALUES(?,?,?,?)",
+                               (symbol, day, at.isoformat(), json.dumps({"close": close, "volume": 100})))
+        return at
+
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_issue_stocks_require_direct_support_instead_of_sharing_a_limit_or_sector(self, hermes):
+        at = self.seed_theme_close()
+        self.data.put("dart_filing", "100001", {"title": "강원에너지 합병", "published_at": AS_OF.isoformat()},
+                      observed_at=at)
+        self.data.put("recent_archive_article", "100004", {
+            "title": "지니언스·파수AI·라온시큐어 정보보안 동반 강세", "published_at": AS_OF.isoformat()}, observed_at=at)
+        self.data.put("briefing_kr_flow", "KR", {"present": True, "session": "2025-01-03", "as_of": at.isoformat(),
+                      "investor_flow": {"kosdaq": {"foreign": 100, "institution": -50}},
+                      "institution_top_buys": [{"symbol": "100002", "name": "바이넥스", "net_buy": 75}],
+                      "foreign_top_buys": [{"symbol": "100002", "name": "바이넥스", "net_buy": 100}]}, observed_at=at)
+        def issue(title, *numbers):
+            return {"title": title, "detail": "시장 흐름", "stocks": [{"symbol": str(100000+n)} for n in numbers]}
+        hermes.return_value = dict(self.response("보안주 강세"), issues=[
+            issue("강원에너지 합병", 1, 2, 3), issue("정보보안", 4, 5, 6, 2), issue("외국인 순매수", 1, 2, 3),
+            issue("코스닥 상장사 강원에너지 합병", 1, 2), issue("기관 순매도 수급", 1, 2)])
+        result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual([[s["name"] for s in item["stocks"]] for item in result["issues"]],
+                         [["강원에너지"], ["지니언스", "파수AI", "라온시큐어"], ["강원에너지", "바이넥스"],
+                          ["강원에너지"], ["강원에너지"]])
+        self.assertEqual(result["issues"][1]["stocks"][1]["description"], "문서 보안")
+        self.assertEqual(result["issues"][1]["stocks"][1]["sector"], "일반서비스")
+        self.assertEqual(result["issues"][1]["stocks"][0]["themes"], ["정보보안", "네트워크 보안"])
+        self.assertEqual(result["sources"]["news"][0]["symbols"], ["100004", "100005", "100006"])
+        self.assertEqual(result["theme_summary"]["leading_themes"][0]["news_count"], 1)
+        self.assertEqual(result["upper_limits"]["count"], 3)
+        self.assertNotIn("after_hours", hermes.call_args.args[2])
+        self.assertNotIn("data_status", hermes.call_args.args[2])
+
+    def test_explicit_co_mention_can_link_unlike_businesses_but_not_a_chain(self):
+        at = self.seed_theme_close()
+        for symbol, codes in (("100001", ["100001", "100002"]), ("100002", ["100002", "100003"])):
+            self.data.put("dart_filing", symbol, {"title": "공동 공시 " + symbol, "symbols": codes,
+                          "published_at": AS_OF.isoformat()}, observed_at=at)
+        reply = dict(self.response("공동 공시"), issues=[{"title": "공동 공시", "detail": "발표 내용",
+                     "stocks": [{"symbol": s} for s in ("100001", "100002", "100003")]}])
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual([s["symbol"] for s in result["issues"][0]["stocks"]], ["100001", "100002"])
+
+    def test_issue_anchor_comes_from_title_detail_or_filing_and_survives_expansion(self):
+        at = self.seed_theme_close()
+        self.data.put("dart_filing", "100001", {"title": "전환합병 결정", "published_at": AS_OF.isoformat()},
+                      observed_at=at)
+        stocks = [{"symbol": s} for s in ("100004", "100001", "100002")]
+        reply = dict(self.response("합병 공시"), issues=[
+            dict(title="강원에너지 합병", detail="시장 흐름", stocks=stocks),
+            dict(title="기업 소식", detail="강원에너지 합병", stocks=stocks),
+            dict(title="전환합병 결정", detail="공시 내용", stocks=stocks),
+            dict(title="강원에너지 합병", detail="발표 내용", stocks=stocks[:1]),
+            dict(title="정보보안 강세", detail="동반주", stocks=stocks[::-1]),
+        ])
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual([[s["name"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["강원에너지"]] * 4 + [["지니언스", "파수AI", "라온시큐어"]])
+
+        def add_unrelated(issues, universe, *args):
+            issues[0]["stocks"].append(universe["100003"])
+
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply), \
+                patch("stock_assistant.market_briefing.expand_related", side_effect=add_unrelated) as expansion:
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(expansion.call_count, 5)
+        self.assertEqual([[s["symbol"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["100001"]] * 4 + [["100004"]])
+
+    def test_issue_anchor_accepts_object_particles_in_title_and_detail(self):
+        at = self.seed_theme_close()
+        stocks = [dict(symbol=s) for s in ("100004", "100001", "100002")]
+        reply = dict(self.response("합병"), issues=[
+            dict(title="강원에너지를 둘러싼 합병", detail="기업 소식", stocks=stocks),
+            dict(title="합병", detail="강원에너지를 둘러싼 합병", stocks=stocks),
+            dict(title="광진실업을 인수", detail="기업 소식", stocks=stocks),
+        ])
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual([[s["name"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["강원에너지"], ["강원에너지"], ["광진실업"]])
+        self.assertEqual(_mentioned_symbols("신강원에너지를 인수", {"100001": "강원에너지"}), [])
+
+    def test_short_catalogued_issuer_anchors_only_at_word_boundaries(self):
+        known = {s: dict(symbol=s, name=name) for s, name in (
+            ("100004", "지니언스"), ("000270", "기아"), ("100002", "바이넥스"), ("100099", "가상"))}
+        stocks = [dict(symbol=s) for s in ("100004", "000270", "100002")]
+        reply = dict(self.response("실적"), issues=[
+            dict(title=t, detail="발표 내용", stocks=stocks)
+            for t in ("기아 실적 발표", "[기아] 실적 발표", "신기아 실적 발표", "기아차 실적 발표", "가상 실적 발표")])
+        result = _commentary(reply, known, self.commentary_evidence())
+        self.assertEqual([[s["name"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["기아"], ["기아"], ["지니언스"], ["지니언스"], ["지니언스"]])
+
+    def test_background_index_move_does_not_add_buyers_to_company_issue(self):
+        evidence = self.commentary_evidence()
+        evidence["market_overview"]["foreign_top_buys"] = [dict(symbol="100002", net_buy=100)]
+        known = {s: dict(symbol=s, name=n) for s, n in (("100001", "강원에너지"), ("100002", "바이넥스"))}
+        stocks = [dict(symbol=s) for s in known]
+        reply = dict(self.response("시장"), issues=[
+            dict(title="강원에너지 합병", detail="코스피 상승에도 합병 불확실성", stocks=stocks),
+            dict(title="강원에너지 합병", detail="외국인 순매수", stocks=stocks),
+            dict(title="시장 동향", detail="코스피 상승", stocks=stocks),
+            dict(title="코스피 상승과 강원에너지", detail="주요 종목", stocks=stocks),
+        ])
+        result = _commentary(reply, known, evidence)
+        self.assertEqual([[s["symbol"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["100001"]] + [["100001", "100002"]] * 3)
+
+    def test_joint_headline_needs_a_shared_topic_beyond_market_sentiment(self):
+        at = self.seed_theme_close()
+        self.data.put("recent_archive_article", "100001", {
+            "title": "강원에너지·바이넥스 실적 기대감", "published_at": AS_OF.isoformat()}, observed_at=at)
+        stocks = [dict(symbol=s) for s in ("100001", "100002")]
+        reply = dict(self.response("기업 동향"), issues=[
+            dict(title="강원에너지 합병 기대감", detail="기업 소식", stocks=stocks),
+            dict(title="강원에너지 실적 기대감", detail="기업 소식", stocks=stocks),
+        ])
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(result["sources"]["news"][0]["symbols"], ["100001", "100002"])
+        self.assertEqual([[s["symbol"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["100001"], ["100001", "100002"]])
+
+    def test_industrial_supply_and_unrelated_joint_articles_are_not_investor_evidence(self):
+        at = self.seed_theme_close()
+        self.data.put("briefing_kr_flow", "KR", {"present": True, "session": "2025-01-03", "as_of": at.isoformat(),
+                      "foreign_top_buys": [{"symbol": "100002", "name": "바이넥스", "net_buy": 100}]}, observed_at=at)
+        for title, stamp in (("강원에너지·바이넥스 합병 검토", AS_OF - timedelta(days=1)),
+                             ("강원에너지·바이넥스 실적 발표", AS_OF)):
+            self.data.put("recent_archive_article", "100001", {"title": title, "symbols": ["100001", "100002"],
+                          "published_at": stamp.isoformat()}, observed_at=stamp)
+        stocks = [dict(symbol=s) for s in ("100001", "100002")]
+        reply = dict(self.response("시장"), issues=[
+            dict(title="강원에너지 합병", detail="원재료 수급 불안", stocks=stocks),
+            dict(title="강원에너지 합병", detail="거래소 발표", stocks=stocks),
+            dict(title="강원에너지 실적 발표", detail="관련 기사", stocks=stocks),
+            dict(title="외국인 수급", detail="상위 종목", stocks=stocks),
+            dict(title="개인 수급", detail="상위 종목", stocks=stocks),
+        ])
+        with patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(len(result["sources"]["news"]), 2)
+        self.assertEqual([[s["symbol"] for s in issue["stocks"]] for issue in result["issues"]],
+                         [["100001"], ["100001"], ["100001", "100002"], ["100001", "100002"], ["100001"]])
+
+    def test_fallback_before_after_hours_uses_facts_and_keeps_coverage_out_of_text(self):
+        at = self.seed_theme_close()
+        self.data.put("briefing_kr_flow", "KR", {
+            "present": True, "session": "2025-01-03", "as_of": at.isoformat(),
+            "kospi": {"value": 2400, "change_pct": -1.25, "as_of": at.isoformat()},
+            "investor_flow": {"kospi": {"foreign": 1200000000, "institution": -100000000},
+                              "kosdaq": {"foreign": 500000000, "institution": -200000000}}}, observed_at=at)
+        result = build_market_briefing("close", as_of=at, **self.paths)
+        self.assertEqual(result["data_status"], dict(news_count=0, schedule_count=0, after_hours="PENDING",
+                                                     distribution_present=True))
+        self.assertFalse(result["after_hours"]["present"])
+        self.assertIn("코스피 하락, 비교 종목은 상승 우세", result["headline"])
+        self.assertNotIn(result["headline"], result["highlights"])
+        body = json.dumps([result[k] for k in ("headline", "issues", "highlights", "summary")], ensure_ascii=False)
+        self.assertNotRegex(body, "확인 불가|자료 없음|오늘 새로 나온 뉴스|시간외")
+        for fact in ("코스피 -1.25%", "6종목 중 6종목(100.0%)", "외국인·기관 합산 순매수 14.0억 원",
+                     "정보보안 평균 +12.00%", "네트워크 접근제어"):
+            self.assertIn(fact, body)
+        self.assertEqual([r["name"] for r in result["issues"][0]["stocks"]], ["지니언스", "파수AI", "라온시큐어"])
+        self.assertEqual(build_market_briefing("close", as_of=at.replace(hour=18), **self.paths)
+                         ["data_status"]["after_hours"], "UNAVAILABLE")
+        with patch("stock_assistant.market_briefing._hermes", return_value=self.response("시간외 동향 확인 불가")):
+            safe = build_market_briefing("close", as_of=at, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(safe["generator"], "FALLBACK_EVIDENCE")
+        self.assertNotIn("확인 불가", safe["summary"])
+
+    def test_fallback_joins_a_matching_story_without_repeating_the_same_issue_or_asserting_a_cause(self):
+        at = self.seed_theme_close()
+        title = "지니언스·파수AI·라온시큐어, 정보보안 동반 강세"
+        self.data.put("recent_archive_article", "100004", {"title": title, "published_at": AS_OF.isoformat()},
+                      observed_at=at)
+        result = build_market_briefing("close", as_of=at, **self.paths)
+        issue, = result["issues"]
+        self.assertEqual(len(issue["stocks"]), 3)
+        self.assertIn("관련 보도 · " + title, issue["detail"])
+        self.assertEqual(result["summary"].count(title), 1)
+
+    def test_derived_ratios_flows_and_theme_rates_preserve_scope_direction_and_dates(self):
+        at = self.seed_theme_close()
+        evidence = build_market_briefing("close", as_of=at, **self.paths)
+        evidence["distribution"].update(up=1607, flat=100, down=779)
+        evidence["market_overview"].update(present=True, session="2025-01-03", kospi={"change_pct": 1.2},
+            investor_flow={"kospi": {"foreign": 10**12, "institution": 200_000_000_000},
+                           "kosdaq": {"foreign": 30_000_000_000, "institution": 4_500_000_000}})
+        for accepted, claims in (
+            (True, ["정보보안 평균 +12.00%", "정보보안 상승 비중 100%", "상승 비중 64.6%",
+                    "전체 종목의 65%가 상승", "2,486종목 중 1,607종목(64.6%) 상승",
+                    "코스피 +1.2%, 전체 종목의 65%가 상승", "외국인·기관 합산 순매수 1조 2,345억 원",
+                    "외국인과 기관이 합산 12,345억원 순매수", "코스피 외국인·기관 합산 1.2조 원 순매수",
+                    "코스피 외국인·기관 합산 순매수 1조 2천억 원",
+                    "코스피, 외국인·기관 합산 1조 2,000억 순매수", "외국인·기관 합산 1,234,500,000,000원 순매수",
+                    "코스닥 외국인·기관 합산 순매수 345억원"]),
+            (False, ["정보보안 평균 +12% 하락", "정보보안 +13%", "정보보안 상승 비중 64.6%",
+                     "상승 비중 65.1%", "전체 종목의 65% 하락", "2,486종목 중 1,606종목(64.6%) 상승",
+                     "외국인·기관 합산 순매도 1조 2,345억원", "외국인·기관 합산 순매수 1조 2,346억원",
+                     "외국인·기관 합산 순매수 1조 7천억 원", "외국인·기관 합산 순매수 1조 1억 2천만 원",
+                     "코스닥 외국인·기관 합산 순매수 1.2조원", "외국인·기관 합산 -12,345억 원 순매수",
+                     "코스피, 외국인·기관 합산 12,345억 순매수", "외국인·기관 합산 순매수 88억"]),
+        ):
+            for claim in claims:
+                with self.subTest(claim=claim):
+                    self.assertEqual(_commentary(self.response(claim), {}, evidence) is not None, accepted)
+        evidence["theme_summary"]["session"] = evidence["market_overview"]["session"] = "2025-01-02"
+        for claim in ("오늘 정보보안 평균 +12%", "오늘 정보보안 상승 비중 100%", "오늘 외국인·기관 합산 순매수 12,345억 원"):
+            self.assertIsNone(_commentary(self.response(claim), {}, evidence))
+        self.assertIsNotNone(_commentary(self.response("오늘 상승 비중 64.6%"), {}, evidence))
+        del evidence["market_overview"]["investor_flow"]["kosdaq"]["institution"]
+        self.assertIsNone(_commentary(self.response("코스닥 외국인·기관 합산 300억원 순매수"), {}, evidence))
+
+    def commentary_evidence(self):
+        evidence = build_market_briefing("close", as_of=AS_OF.replace(hour=18, minute=10), **self.paths)
+        evidence["movers"]["session"] = "2025-01-03"
+        evidence["distribution"] = dict(present=True, session="2025-01-03", up=1607, down=779, flat=100)
+        evidence["theme_summary"] = dict(present=True, session="2025-01-03",
+            leading_themes=[dict(theme="정보보안", avg_change_pct=-12, count=4, up_count=1, up_ratio_pct=25)])
+        evidence["market_overview"] = dict(present=True, session="2025-01-03",
+            kospi=dict(value=2530, change_pct=1.2), kosdaq=dict(value=990, change_pct=-1),
+            investor_flow={"kosdaq": {"foreign": 300 * 10**8, "institution": -45 * 10**8, "retail": -255 * 10**8}})
+        return evidence
+
+    def assert_claims(self, evidence, accepted, rejected, known=None):
+        for expected, claims in ((True, accepted), (False, rejected)):
+            for text in claims:
+                with self.subTest(text=text):
+                    result = _commentary(self.response(text), known or {}, evidence)
+                    self.assertEqual(result is not None, expected)
+                    if expected:
+                        self.assertEqual(result["summary"], text)
+
+    def test_flow_claims_separate_net_joint_and_ordered_investor_directions(self):
+        evidence = self.commentary_evidence()
+        self.assert_claims(evidence, [
+            "외국인·기관 합산 순매수 255억원", "외국인·기관 합산 순매수", "외국인 순매수, 기관 순매도",
+            "외국인 300억원 순매수, 기관 45억원 순매도", "외국인·기관 각각 300억원 순매수, 45억원 순매도",
+            "기관과 외국인은 각각 -45억, +300억", "외국인 300억원 순매수, 개인 255억원 순매도",
+        ], [
+            "외국인·기관 동반 순매수 255억원", "기관 순매수", "외국인·기관 동반 순매수",
+            "외국인·기관 합산 순매도", "외국인·기관 각각 300억원, 45억원 순매수",
+            "외국인·기관 각각 45억원 순매수, 300억원 순매도", "외국인·기관 각각 255억원 순매수",
+            "외국인 순매도, 기관 순매수", "외국인·기관 합산 -255억원", "기관과 외국인은 각각 +45억, +300억",
+        ])
+        evidence["market_overview"]["investor_flow"]["kospi"] = {"foreign": 30 * 10**8, "institution": 10 * 10**8}
+        self.assert_claims(evidence, [
+            "코스닥 외국인 300억원 순매수, 기관 45억원 순매도",
+            "코스닥 외국인 300억원 순매수, 코스피 기관 10억원 순매수",
+            "코스피 외국인과 기관 동반 순매수 40억원", "코스피 외국인과 기관은 각각 30억, 10억원 순매수",
+            "코스피에서는 외국인 순매수, 기관 순매수", "코스피·코스닥 외국인·기관 합산 295억원 순매수",
+        ], [
+            "코스닥 외국인 300억원 순매수, 기관 35억원 순매도", "코스닥 외국인 순매수, 기관 순매수",
+            "코스피 외국인과 기관 각각 10억, 30억원 순매수", "코스피 외국인과 기관 동반 순매도",
+        ])
+
+    def test_numeric_claims_must_match_the_dated_evidence_section(self):
+        evidence = self.commentary_evidence()
+        evidence["theme_summary"]["session"] = evidence["market_overview"]["session"] = "2025-01-02"
+        self.assert_claims(evidence, [
+            "2025-01-02 정보보안 평균 -12%", "1월 2일 코스닥 외국인·기관 합산 순매수 255억원",
+            "2025년 1월 2일 정보보안 상승 비중 25%", "2025-01-02 코스피 +1.2%",
+        ], [
+            "2025-01-03 정보보안 평균 -12%", "1월 3일 코스닥 외국인·기관 합산 순매수 255억원",
+            "2025-01-03 외국인·기관 합산 순매수 255억", "2025-01-03 정보보안 상승 비중 25%",
+            "2025.01.03 코스피 +1.2%", "2025-01-02 상승 비중 64.6%", "1월 3일 코스닥 기관 순매도",
+        ])
+
+    def test_theme_breadth_inherits_the_previous_subject_until_a_market_reset(self):
+        evidence = self.commentary_evidence()
+        self.assert_claims(evidence, [
+            "정보보안 평균 -12%, 상승 비중 25%", "정보보안 4종목 중 1종목(25%) 상승",
+            "정보보안 평균 -12%, 4종목 중 1종목 상승", "정보보안 평균 -12%, 전체 종목의 65%가 상승",
+            "정보보안 평균 -12%, 시장 전체 상승 비중 64.6%", "상승 비중 64.6%, 정보보안 상승 비중 25%",
+            "정보보안 평균 -12%. 상승 비중 64.6%",
+        ], [
+            "정보보안 평균 -12%, 상승 비중 64.6%", "정보보안 4종목 중 2종목(25%) 상승",
+            "정보보안 5종목 중 1종목(25%) 상승", "정보보안 4종목 중 1종목(64.6%) 상승",
+            "정보보안 평균 -12%, 시장 전체 상승 비중 25%", "정보보안 평균 -12%, 4종목 중 2종목 상승",
+        ])
+
+    def test_issue_detail_inherits_title_theme_until_subject_changes(self):
+        evidence = self.commentary_evidence()
+        evidence["theme_summary"]["leading_themes"].append(
+            dict(theme="반도체", avg_change_pct=3, count=5, up_count=3, up_ratio_pct=60))
+        details = ["상승 비중 64.6%", "상승 비중 25%", "4종목 중 1종목 상승",
+                   "반도체 상승 비중 60%", "시장 전체 상승 비중 64.6%"]
+        reply = dict(self.response("테마"), issues=[dict(title="정보보안 평균 -12%", detail=d) for d in details])
+        result = _commentary(reply, {}, evidence)
+        self.assertEqual([issue["detail"] for issue in result["issues"]], details[1:])
+
+    def test_issue_detail_inherits_title_market_until_explicit_flow_switch(self):
+        evidence = self.commentary_evidence()
+        evidence["market_overview"]["investor_flow"]["kospi"] = {"institution": 2000 * 10**8}
+        details = ["기관 순매수", "기관 45억원 순매도", "코스피 기관 2,000억원 순매수",
+                   "기관 순매도, 전체 시장 기관 1,955억원 순매수", "기관 순매도, 코스피 기관 순매수"]
+        reply = dict(self.response("수급"), issues=[dict(title="코스닥 수급", detail=d) for d in details])
+        result = _commentary(reply, {}, evidence)
+        self.assertEqual([issue["detail"] for issue in result["issues"]], details[1:])
+
+    def test_issue_title_date_applies_to_flows_and_ratios_unless_detail_redates(self):
+        evidence = self.commentary_evidence()
+        for subject, detail in (("코스닥 수급", "기관 45억원 순매도"), ("정보보안", "상승 비중 25%"),
+                                ("시장", "상승 비중 64.6%"), ("시장", "코스피 +1.2%")):
+            with self.subTest(subject=subject, detail=detail):
+                reply = dict(self.response("시장"), issues=[
+                    dict(title="2025-01-02 " + subject, detail=detail),
+                    dict(title="1월 3일 " + subject, detail=detail),
+                    dict(title="2025-01-02 " + subject, detail="2025-01-03 " + detail),
+                ])
+                result = _commentary(reply, {}, evidence)
+                self.assertEqual(result["issues"], [dict(i, stocks=[]) for i in reply["issues"][1:]])
+
+    def test_same_named_sector_and_investment_theme_use_distinct_rates_counts_and_ratios(self):
+        evidence = self.commentary_evidence()
+        evidence["theme_summary"]["sector_map"] = [
+            dict(theme="정보보안", avg_change_pct=3, count=20, up_count=12, up_ratio_pct=60)]
+        self.assert_claims(evidence, [
+            "정보보안 테마 평균 -12%", "정보보안 업종 평균 +3%", "KRX 업종 정보보안 +3%",
+            "정보보안 업종 평균 +3%, 상승 비중 60%", "정보보안 테마 평균 -12%, 상승 비중 25%",
+            "정보보안 업종 20종목 중 12종목(60%) 상승", "정보보안 테마 평균 -12%, 정보보안 업종 평균 +3%",
+        ], [
+            "정보보안 테마 평균 +3%", "정보보안 업종 평균 -12%", "KRX 업종 정보보안 -12%",
+            "정보보안 업종 상승 비중 25%", "정보보안 테마 상승 비중 60%",
+            "정보보안 업종 4종목 중 1종목(25%) 상승",
+        ])
+
+    def test_plain_breadth_counts_index_points_and_direction_synonyms_require_evidence(self):
+        evidence = self.commentary_evidence()
+        known = {"005930": dict(symbol="005930", name="삼성전자", change_pct=2),
+                 "000660": dict(symbol="000660", name="하이닉스", change_pct=-2)}
+        self.assert_claims(evidence, [
+            "2,486종목 중 1,607종목 상승", "2,486종목 중 779종목이 하락", "100종목 보합",
+            "2,486종목 중 상승 1,607종목", "상승 1,607종목, 하락 779종목, 보합 100종목",
+            "코스피 2,530포인트로 마감", "코스피 30포인트 상승", "코스닥 10포인트 하락",
+            "삼성전자 2% 뛰었다", "하이닉스 2% 떨어졌다", "하이닉스 2% 밀렸다",
+        ], [
+            "2,486종목 중 9,999종목 상승", "2,480종목 중 1,607종목 상승", "2,486종목 중 1,607종목이 하락",
+            "2,486종목 중 상승 9,999종목", "상승 1,607종목, 하락 777종목", "상승 1,604종목",
+            "101종목 보합", "코스피 9,999포인트 상승", "코스피 2,530포인트 상승", "코스피 30포인트 하락",
+            "코스닥 999포인트로 마감", "코스닥 10포인트 상승", "삼성전자 2% 떨어졌다", "삼성전자 2% 빠졌다",
+            "삼성전자 2% 밀렸다", "삼성전자 2% 떨어지는 중", "삼성전자 2% 빠지며", "삼성전자 2% 밀리며",
+            "하이닉스 2% 뛰었다", "하이닉스 2% 치솟았다",
+        ], known)
+
+    def test_breadth_counts_allow_the_korean_counter_without_bypassing_validation(self):
+        self.assert_claims(self.commentary_evidence(), [
+            "2,486개 종목 중 1,607개 종목 상승", "2,486개종목 중 하락 779개 종목",
+            "2,486개 종목 중 1,607개 종목(64.6%) 상승",
+        ], [
+            "2,486개 종목 중 9,999개 종목 상승", "2,480개 종목 중 1,607종목 상승", "하락 778개 종목",
+            "2,486개 종목 중 1,607개 종목(25%) 상승",
+        ])
+
+    def test_snapshot_counts_use_only_the_named_session(self):
+        evidence = self.commentary_evidence()
+        evidence["after_hours"] = dict(present=True, count=30, up_count=8, down_count=20)
+        evidence["pre_market"] = dict(present=True, count=12, up_count=9, down_count=3)
+        evidence["intraday_snapshot"] = dict(present=True, count=18, up_count=7, down_count=10)
+        self.assert_claims(evidence, [
+            "시간외 30종목 중 8종목 상승", "시간외 30개 종목 중 8개 종목(26.7%) 상승", "시간외 2종목 보합",
+            "프리마켓 12종목 중 9종목 상승", "장전 하락 3개 종목", "12:00 18종목 중 10종목 하락",
+            "장전 12종목 중 9종목 상승 마감", "시간외 상승 8종목, 하락 20종목",
+        ], [
+            "시간외 2,486종목 중 1,607종목 상승", "시간외 30종목 중 9종목 상승", "장전 30종목 중 8종목 상승",
+            "프리마켓 하락 779개 종목", "12:00 2,486종목 중 779종목 하락", "시간외 30종목 중 8종목(64.6%) 상승",
+        ])
+        evidence["pre_market"]["as_of"] = (AS_OF - timedelta(days=1)).isoformat()
+        self.assert_claims(evidence, [], ["장전 12종목 중 9종목 상승"])
+        evidence["pre_market"] = dict(present=False)
+        self.assert_claims(evidence, [], ["장전 2,486종목 중 1,607종목 상승"])
+
+    def test_index_return_before_comma_does_not_scope_following_market_counts(self):
+        self.assert_claims(self.commentary_evidence(), [
+            "코스피 +1.2%, 2,486종목 중 1,607종목(64.6%) 상승",
+            "코스피 +1.2%, 2,486개 종목 중 1,607개 종목 상승",
+        ], [
+            "코스피 +1.2%, 2,486종목 중 1,606종목(64.6%) 상승",
+            "코스피 +1.2%, 2,486종목 중 1,607종목(25%) 상승", "코스피 2,486종목 중 1,607종목 상승",
+        ])
+
+    def test_session_specific_returns_and_issue_badges_never_borrow_the_regular_close(self):
+        evidence = self.commentary_evidence()
+        known = {"005930": dict(symbol="005930", name="삼성전자", change_pct=2),
+                 "000660": dict(symbol="000660", name="하이닉스", change_pct=1)}
+        for key, hour, minute, pct in (("pre_market", 8, 30, -3), ("after_hours", 18, 0, 5)):
+            evidence[key] = dict(present=True, as_of=AS_OF.replace(hour=hour, minute=minute).isoformat(),
+                                 leaders=[dict(known["005930"], change_pct=pct)])
+        self.assert_claims(evidence, [
+            "시간외 삼성전자 +5%", "삼성전자 종가 +2%", "장전 삼성전자 -3%", "정규장 삼성전자 +2%",
+            "삼성전자 장전 -3% → 정규장 +2% → 시간외 +5%", "2025-01-03 시간외 삼성전자 +5%",
+        ], [
+            "시간외 삼성전자 +2%", "삼성전자 정규장 +5%", "삼성전자 장전 +2%",
+            "시간외 하이닉스 +1%", "장전 하이닉스 +1%", "2025-01-02 시간외 삼성전자 +5%",
+            "2025-01-02 삼성전자 +2%", "시간외 삼성전자 +5%, 하이닉스 +1%",
+            "시간외 정보보안 평균 -12%", "장전 코스피 +1.2%", "시간외 상승 비중 64.6%",
+        ], known)
+        reply = dict(self.response("요약"), issues=[
+            dict(title=title, detail="삼성전자 " + detail, stocks=[dict(symbol="005930")])
+            for title, detail in (("시간외", "+2%"), ("시간외", "+5%"), ("정규장", "+2%"), ("장전", "-3%"))])
+        result = _commentary(reply, known, evidence)
+        self.assertIsNotNone(result)
+        self.assertEqual([(r["title"], r["stocks"][0]["change_pct"]) for r in result["issues"]],
+                         [("시간외", 5), ("정규장", 2), ("장전", -3)])
+
+    def test_trailing_session_labels_apply_to_the_same_rate_and_badge(self):
+        evidence = self.commentary_evidence()
+        stock = dict(symbol="005930", name="삼성전자", change_pct=2)
+        known = {"005930": stock}
+        evidence["after_hours"] = dict(present=True, leaders=[dict(stock, change_pct=5)])
+        evidence["pre_market"] = dict(present=True, leaders=[dict(stock, change_pct=-3)])
+        self.assert_claims(evidence, [
+            "삼성전자 +5%로 시간외 마감", "삼성전자 -3%로 프리마켓 마감", "삼성전자 -3% 장전",
+            "삼성전자 +2%, 시간외 삼성전자 +5%", "삼성전자 +5%로 시간외 마감, 정규장 삼성전자 +2%",
+        ], [
+            "삼성전자 +2%로 시간외 마감", "삼성전자 +2%로 프리마켓 마감", "삼성전자 +2% 장전",
+            "삼성전자 +5%로 시간외 마감, 정규장 삼성전자 +5%",
+        ], known)
+        reply = dict(self.response("시장"), issues=[
+            dict(title="삼성전자", detail="삼성전자 " + text, stocks=[dict(symbol="005930")])
+            for text in ("+5%로 시간외 마감", "-3%로 장전 마감", "+2%로 시간외 마감")])
+        result = _commentary(reply, known, evidence)
+        self.assertEqual([issue["stocks"][0]["change_pct"] for issue in result["issues"]], [5, -3])
+
+    def test_transition_words_keep_the_later_session_off_the_first_return(self):
+        evidence = self.commentary_evidence()
+        stock = dict(symbol="005930", name="삼성전자", change_pct=2)
+        other = dict(symbol="000660", name="하이닉스", change_pct=1)
+        evidence["after_hours"] = dict(present=True, leaders=[dict(stock, change_pct=5), dict(other, change_pct=5)])
+        self.assert_claims(evidence, [
+            "삼성전자 정규장 +2% 이후 시간외 +5%", "삼성전자 정규장 +2%에 이어 시간외 +5%",
+            "삼성전자 정규장 +2% 뒤 시간외 +5%", "삼성전자 정규장 +2% 하이닉스 +5%로 시간외 마감",
+        ], [
+            "삼성전자 정규장 +5% 이후 시간외 +5%", "삼성전자 정규장 +2% 이후 시간외 +2%",
+            "삼성전자 정규장 +2% 하이닉스 +1%로 시간외 마감",
+        ], {"005930": stock, "000660": other})
+
+    def test_current_in_after_hours_issue_keeps_snapshot_rates_and_counts(self):
+        evidence = self.commentary_evidence()
+        stock = dict(symbol="005930", name="삼성전자", change_pct=2)
+        evidence["after_hours"] = dict(present=True, count=30, up_count=8, down_count=20,
+                                       leaders=[dict(stock, change_pct=5)])
+        details = ["현재 삼성전자 +5%", "현재 30종목 중 8종목(26.7%) 상승", "현재 정규장 삼성전자 +2%",
+                   "현재 삼성전자 +2%", "현재 2,486종목 중 1,607종목 상승"]
+        reply = dict(self.response("시장"), issues=[
+            dict(title="시간외", detail=d, stocks=[dict(symbol="005930")]) for d in details])
+        result = _commentary(reply, {"005930": stock}, evidence)
+        self.assertEqual([(i["detail"], i["stocks"][0]["change_pct"]) for i in result["issues"]],
+                         list(zip(details[:3], [5, 5, 2])))
+
+    def test_pre_market_prior_daily_issue_badge_keeps_the_previous_close(self):
+        self.save_bar(4, 10000, AS_OF - timedelta(days=3))
+        self.save_bar(1, 10200, AS_OF - timedelta(hours=15))
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            db.execute("INSERT INTO securities VALUES (?,?)", ("005930", json.dumps({"name": "삼성전자"})))
+
+        def observe(snapshot, db):
+            snapshot._add("005930", 10710, snapshot.target, AS_OF)
+
+        reply = dict(self.response("시장"), issues=[
+            dict(title=title, detail=detail, stocks=[dict(symbol="005930")]) for title, detail in (
+                ("시장", "전일 삼성전자 +2%"), ("전일 삼성전자 +2%", "일봉 기준"), ("전일 일봉", "삼성전자 +2%"),
+                ("시장", "전일 삼성전자 +5%"), ("장전", "삼성전자 전일 대비 +5%"))])
+        with patch("stock_assistant.market_briefing.SessionPrices.read_stock", autospec=True, side_effect=observe), \
+                patch("stock_assistant.market_briefing._hermes", return_value=reply):
+            result = build_market_briefing("pre-market", as_of=AS_OF, **dict(self.paths, ai_mode="hermes"))
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual([(i["detail"], i["stocks"][0]["change_pct"]) for i in result["issues"]], [
+            ("전일 삼성전자 +2%", 2), ("일봉 기준", 2), ("삼성전자 +2%", 2), ("삼성전자 전일 대비 +5%", 5)])
+        self.assertEqual(result["pre_market"]["tracked"][0]["change_pct"], 5)
+
+    def test_year_end_calendar_includes_confirmed_next_open_and_ignores_future_revisions(self):
+        at = datetime.fromisoformat("2025-12-30T15:46:00+09:00")
+        def calendar(when):
+            return {"calendar": {"tomorrow": {"date": "2025-12-31", "integrated": None},
+                    "nextBusinessDay": {"date": "2026-01-02", "integrated": {"regularMarket": {"startTime": when}}}}}
+        self.data.put("market_calendar", "KR", calendar("2026-01-02T01:00:00Z"), observed_at=at)
+        self.data.put("market_calendar", "KR", calendar("2026-01-02T00:00:00Z"), observed_at=at+timedelta(seconds=1))
+        result = build_market_briefing("close", as_of=at, **self.paths)
+        self.assertEqual(result["schedule"], [{"date": "2025-12-31", "label": "국내 증시 휴장", "kind": "HOLIDAY"},
+                         {"date": "2026-01-02", "time": "10:00", "label": "국내 증시 개장", "kind": "OPEN"}])
+        self.assertEqual(result["data_status"]["schedule_count"], 2)
+
+    def test_next_session_is_not_superseded_by_old_calendars_or_crowded_out_by_listings(self):
+        at = datetime.fromisoformat("2025-01-06T15:46:00+09:00")
+        self.data.put("market_calendar", "KR", {"calendar": {"nextBusinessDay": {"date": "2025-01-08"}}},
+                      observed_at=at - timedelta(hours=1))
+        tomorrow = {"date": "2025-01-07", "integrated": {"regularMarket": {"startTime": "2025-01-07T00:00:00Z"}}}
+        self.data.put("market_calendar", "KR", {"calendar": {"tomorrow": tomorrow, "nextBusinessDay": tomorrow}},
+                      observed_at=at)
+        self.data.put("briefing_schedule", "ALL", {"events": [
+            {"date": "2025-01-06", "kind": "LISTING", "name": f"신규기업{i}"} for i in range(33)]}, observed_at=at)
+        result = build_market_briefing("close", as_of=at, **self.paths)
+        self.assertEqual(len(result["schedule"]), 32)
+        self.assertEqual(result["schedule"][-1], {"date": "2025-01-07", "kind": "OPEN",
+                                                  "label": "국내 증시 개장", "time": "09:00"})
+        self.assertEqual(result["data_status"]["schedule_count"], 1)
+
+    def test_corrected_next_business_day_suppresses_an_older_tomorrow_open(self):
+        at = datetime.fromisoformat("2025-01-06T15:46:00+09:00")
+        old = {"date": "2025-01-07", "integrated": {"regularMarket": {"startTime": "2025-01-07T00:00:00Z"}}}
+        self.data.put("market_calendar", "KR", {"calendar": {"tomorrow": old, "nextBusinessDay": old}},
+                      observed_at=at - timedelta(hours=1))
+        self.data.put("market_calendar", "KR", {"calendar": {"nextBusinessDay": {"date": "2025-01-08"}}},
+                      observed_at=at)
+        result = build_market_briefing("close", as_of=at, **self.paths)
+        self.assertEqual(result["schedule"], [{"date": "2025-01-08", "kind": "OPEN", "label": "국내 증시 개장"}])
+        self.assertEqual(result["data_status"]["schedule_count"], 1)
+
+    def test_curated_short_issuers_support_list_particles_and_exact_alias_boundaries(self):
+        names = {"000001": "기아", "000002": "현대차", "000003": "파수AI", "000004": "지니언스",
+                 "000005": "라온시큐어", "000006": "공급"}
+        for sep in ("와 ", "랑 ", ", ", "·", "ㆍ"):
+            with self.subTest(sep=sep):
+                self.assertEqual(_mentioned_symbols("기아" + sep + "현대차 동반 상승", names), ["000001", "000002"])
+        self.assertEqual(_mentioned_symbols("지니언스와 파수, 라온시큐어", names), ["000004", "000003", "000005"])
+        self.assertEqual(_mentioned_symbols("파수와 지니언스", names), ["000003", "000004"])
+        self.assertEqual(_mentioned_symbols("기아와 빈곤 문제", names), [])
+        self.assertEqual(_mentioned_symbols("기아차량·파수꾼과 공급·현대차", names), ["000002"])
 
     def test_close_comparison_is_not_a_historical_return(self):
         options = self.seed_close(current=False, article="예시기업 실적 발표")
@@ -911,7 +1448,50 @@ class MarketBriefingTests(unittest.TestCase):
         articles = {r["title"]: (r["symbol"], r["name"]) for r in result["sources"]["news"]}
         self.assertEqual(articles["한빛철강, 생산 확대"], ("200003", "한빛철강"))
         self.assertEqual(articles["한빛철강·동해제약 동반 강세"][0], "")
+        shared = next(r for r in result["sources"]["news"] if "동반 강세" in r["title"])
+        self.assertEqual(shared["symbols"], ["200003", "200001"])
         self.assertEqual(articles["공급망 관련주 강세"][0], "")
+
+    def test_auto_theme_feed_is_live_only_and_supplements_uncatalogued_issuers(self):
+        rows = self.seed_market()
+        self.themes.return_value = {symbol: ["HBM", "온디바이스AI"] for symbol in ("100001", "100002")}
+        live, _ = self.market_run("INTRADAY", rows, [])
+        self.themes.assert_called_once()
+        self.assertEqual({t["theme"] for t in live["theme_summary"]["leading_themes"]}, {"HBM", "온디바이스AI"})
+        past = build_market_briefing("intraday", live_feeds="auto", as_of=AS_OF, **self.paths)
+        self.themes.assert_called_once()
+        self.assertEqual(past["theme_summary"]["leading_themes"], [])
+
+    def test_ranked_theme_search_preserves_aliases_bounded_symbols_and_duplicate_evidence(self):
+        names = {str(100001+i): name for i, name in enumerate(("지니언스", "파수AI", "라온시큐어", "안랩", "윈스", "이글루코퍼레이션"))}
+        leaders = [dict(symbol=s, name=name) for s, name in names.items()]
+        title = "[특징주] 지니언스·파수·라온시큐어·안랩·윈스·이글루코퍼레이션 정보보안 강세"
+        def page(query, start):
+            articles = (NewsArticle(title, "https://example.invalid/a", AS_OF, AS_OF),
+                        NewsArticle("정보보안 관련주 상승", "https://example.invalid/b", AS_OF, AS_OF))
+            return NewsPage(articles if query == "정보보안" else (), 2, start, 1, AS_OF)
+        with patch("stock_assistant.market_briefing.NewsApiBudget") as budget, \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            budget.return_value.path.samefile.return_value = False
+            client = provider.return_value
+            client.archive_page.side_effect = page
+            live = _live_news(leaders, (self.stock, self.research), names,
+                              leading_themes=[dict(theme=tag) for tag in ("정보보안", "HBM", "원전")])
+        client.archive_batch.assert_called_once_with(8)
+        self.assertEqual([call.kwargs["query"] for call in client.archive_page.call_args_list],
+                         ["지니언스", "파수AI", "코스피", "코스닥", "특징주", "관련주", "정보보안", "HBM"])
+        self.assertEqual(live[0]["symbols"], list(names)[:5])
+        self.assertEqual(live[0]["themes"], ["정보보안"])
+        self.assertEqual((live[1]["symbol"], live[1]["symbols"], live[1]["theme"]), ("", [], "정보보안"))
+        saved = dict(title=title, symbol="100001", name="지니언스", summary="원문 요약",
+                     published_at=AS_OF.isoformat(), observed_at=AS_OF.isoformat())
+        merged = _merge_news([saved], live + [dict(saved, title="미래", published_at=(AS_OF+timedelta(seconds=1)).isoformat())], AS_OF)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["symbols"], list(names)[:5])
+        self.assertEqual(merged[0]["theme"], "정보보안")
+        self.assertEqual(merged[0]["summary"], "원문 요약")
+        self.assertNotIn("symbols", saved)
 
 
     def test_naive_latest_observation_does_not_displace_valid_sessions(self):
@@ -1079,9 +1659,12 @@ class MarketBriefingTests(unittest.TestCase):
         self.save_bar(4, 100, stamp)
         self.save_bar(1, 110, stamp)
         morning = publish_market_briefing("pre-market", as_of=AS_OF, **self.paths)
-        self.assertEqual([e["kind"] for e in morning["schedule"]], ["OPEN", "HOLIDAY"])
+        self.assertEqual([e["kind"] for e in morning["schedule"]], ["OPEN", "HOLIDAY", "OPEN"])
+        self.assertEqual(morning["schedule"][-1], {"date": "2025-01-06", "kind": "OPEN", "label": "국내 증시 개장"})
         self.assertEqual(morning["schedule"][0]["time"], "09:00")
-        self.assertIn("오늘 새로 나온 뉴스는 안 보여요", morning["highlights"])
+        self.assertEqual(morning["data_status"]["news_count"], 0)
+        self.assertNotIn("오늘 새로 나온 뉴스는 안 보여요", morning["highlights"])
+        self.assertEqual(morning["data_status"]["schedule_count"], 1)
         later = AS_OF + timedelta(hours=4)
         intraday = build_market_briefing("intraday", as_of=later, **self.paths)
         self.assertEqual(intraday["issue_followup"][0]["prev_pct"], 10)

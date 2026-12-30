@@ -11,7 +11,7 @@ export type Phase = keyof typeof phases
 export const phaseKeys = Object.keys(phases) as Phase[]
 export type Stock = {
   name: string; symbol: string; change_pct?: number | null; turnover?: number | null
-  description?: string; reason?: string; theme?: string; relationship?: string
+  description?: string; reason?: string; theme?: string; themes?: string[]; sector?: string; relationship?: string
 }
 type Issue = { title: string; detail?: string; stocks?: Stock[] }
 type Distribution = {
@@ -40,6 +40,10 @@ type RecordBody = {
   summary: string
   headline?: string
   highlights?: string[]
+  data_status?: {
+    news_count?: number; schedule_count?: number; distribution_present?: boolean
+    after_hours?: 'PENDING' | 'OBSERVED' | 'UNAVAILABLE'
+  }
   us_market?: Section<{
     as_of: string; summary: string; indices: (MarketIndex & { code: string; name: string })[]
     featured: Stock[]
@@ -94,6 +98,26 @@ export function BriefingHeader({ item }: { item: Briefing }) {
   </>
 }
 
+function RelatedStocks({ rows }: { rows: Stock[] }) {
+  return <ul className="market-related" aria-label="관련주">
+    {rows.map(stock => {
+      const name = stock.name || stock.symbol
+      const role = stock.description || stock.sector
+      return <li key={stock.symbol} className="market-stock-row">
+        <span className="market-monogram" aria-hidden="true">{name.match(/^[a-z]{1,2}/i)?.[0].toUpperCase() ?? Array.from(name)[0]}</span>
+        <div className="market-company">
+          <div className="cluster">
+            <strong>{name}</strong>
+            {stock.relationship && <span className="market-relationship">{stock.relationship}</span>}
+          </div>
+          {role && <span className="muted">{role}</span>}
+        </div>
+        <span className="market-rate"><Pnl value={stock.change_pct} format={percent} emptyText="—" /></span>
+      </li>
+    })}
+  </ul>
+}
+
 export function Issues({ issues, compact = false }: { issues: Issue[]; compact?: boolean }) {
   return <ol className={compact ? 'market-issues compact' : 'market-issues'}>
     {issues.map((issue, index) => <li key={index}>
@@ -101,13 +125,13 @@ export function Issues({ issues, compact = false }: { issues: Issue[]; compact?:
       <div className={compact ? 'cluster' : 'stack'}>
         <strong>{issue.title}</strong>
         {!compact && issue.detail && <p>{issue.detail}</p>}
-        {!!issue.stocks?.length && <div className={compact ? 'cluster' : 'market-related'} aria-label="관련주">
-          {issue.stocks.map(stock => <div className="cluster" key={stock.symbol}>
-            <Badge>{stock.name || stock.symbol} {stock.change_pct != null && <Pnl value={stock.change_pct} format={percent} />}</Badge>
-            {!compact && stock.relationship && <span className="market-number">{stock.relationship}</span>}
-            {!compact && stock.description && <span className="muted">{stock.description}</span>}
-          </div>)}
-        </div>}
+        {!!issue.stocks?.length && (compact
+          ? <div className="cluster" aria-label="관련주">
+            {issue.stocks.map(stock => <Badge key={stock.symbol}>{stock.name || stock.symbol}
+              {stock.change_pct != null && <> <Pnl value={stock.change_pct} format={percent} /></>}
+            </Badge>)}
+          </div>
+          : <RelatedStocks rows={issue.stocks} />)}
       </div>
     </li>)}
   </ol>

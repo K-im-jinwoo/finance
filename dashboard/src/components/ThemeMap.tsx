@@ -9,12 +9,18 @@ export type ThemeTile = {
   count: number
   leader_symbol: string
   leader_name: string
+  leader_change_pct?: number
+  up_ratio_pct?: number
+  up_count?: number
+  news_count?: number
+  members?: { symbol: string; name: string; change_pct: number }[]
 }
 
 export type ThemeSummary = {
   delayed?: boolean
   session: string; classified_count: number; total_count: number
-  theme_map: ThemeTile[]; strong_themes: ThemeTile[]; weak_themes: ThemeTile[]
+  theme_map: ThemeTile[]; strong_themes?: ThemeTile[]; weak_themes?: ThemeTile[]
+  leading_themes?: ThemeTile[]; sector_map?: ThemeTile[]
 }
 
 type Box = { left: number; top: number; width: number; height: number }
@@ -59,6 +65,32 @@ function partition(rows: Weighted[], box: Box): Cell[] {
   return [...partition(rows.slice(0, split), a), ...partition(rows.slice(split), b)]
 }
 
+function validTile(tile: ThemeTile) {
+  return tile.weight > 0 && Number.isFinite(tile.weight) && Number.isFinite(tile.avg_change_pct)
+}
+
+function TileDetail({ tile }: { tile: ThemeTile }) {
+  const peers = tile.members?.filter(row => row.symbol !== tile.leader_symbol).slice(0, 3) ?? []
+  return <div className="market-map-detail stack" role="status" aria-atomic="true">
+    <div className="cluster">
+      <strong>{tile.theme}</strong>
+      <span className="muted">평균 등락률</span><Pnl value={tile.avg_change_pct} format={percent} />
+      <span>{numeric(tile.count)}종목</span>
+      {tile.up_ratio_pct != null && <span>상승 비율 {percent(tile.up_ratio_pct)}
+        {tile.up_count != null && ' (' + numeric(tile.up_count) + '종목)'}</span>}
+      {!!tile.news_count && <span className="muted">뉴스 {numeric(tile.news_count)}건</span>}
+    </div>
+    <ul className="market-map-members" aria-label="대표주 및 주요 동반주">
+      {[{ symbol: tile.leader_symbol, name: tile.leader_name, change_pct: tile.leader_change_pct }, ...peers].map((row, i) =>
+        <li key={row.symbol}>
+          <span className="muted">{i === 0 ? '대표주' : '동반주'}</span>
+          <span className="cluster"><strong>{row.name}</strong><span className="muted mono">{row.symbol}</span></span>
+          {row.change_pct != null && <Pnl value={row.change_pct} format={percent} />}
+        </li>)}
+    </ul>
+  </div>
+}
+
 export function ThemeMap({ data, live, title = '지금 테마맵', previous, delayed }: {
   data: ThemeSummary; live: boolean; title?: string; previous?: boolean; delayed?: boolean
 }) {
@@ -66,6 +98,8 @@ export function ThemeMap({ data, live, title = '지금 테마맵', previous, del
   const [width, setWidth] = useState(720)
   const [selected, setSelected] = useState('')
   const [hovered, setHovered] = useState('')
+  const [mode, setMode] = useState<'leading' | 'sector'>('leading')
+  const [expanded, setExpanded] = useState(false)
   useEffect(() => {
     if (!figure.current || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(([entry]) => setWidth(Math.max(200, Math.round(entry.contentRect.width))))
@@ -73,9 +107,21 @@ export function ThemeMap({ data, live, title = '지금 테마맵', previous, del
     return () => observer.disconnect()
   }, [])
 
-  const tiles = data.theme_map.filter(tile => tile.weight > 0 && Number.isFinite(tile.weight)
-    && Number.isFinite(tile.avg_change_pct)).slice(0, 16)
+  const leading = data.leading_themes?.filter(validTile) ?? []
+  const sectors = data.sector_map?.filter(validTile) ?? []
+  const legacy = data.theme_map.filter(validTile)
+  const secondary = sectors.length ? sectors : legacy
+  const showLeading = !!leading.length && (mode === 'leading' || !secondary.length)
+  const showSectors = !showLeading && !!sectors.length
+  const source = showLeading ? leading : secondary
+  const tiles = source.slice(0, expanded ? 64 : 16)
   if (!tiles.length) return null
+  function switchMap(next: typeof mode) {
+    setMode(next)
+    setSelected('')
+    setHovered('')
+    setExpanded(false)
+  }
   const pinned = tiles.find(tile => tile.theme === selected) ?? tiles[0]
   const active = tiles.find(tile => tile.theme === hovered) ?? pinned
   const columns = Math.max(2, Math.min(5, Math.floor(width / 145)))
@@ -87,11 +133,17 @@ export function ThemeMap({ data, live, title = '지금 테마맵', previous, del
 
   const basis = !previous && delayed ? 'KRX 20분 지연 기준' : live ? '12:00 관측' : '일봉 기준'
   return <Panel title={title} actions={<span className="muted">{previous && '직전 거래일 · '}{data.session} {basis}</span>}>
+    {!!leading.length && !!secondary.length && <div className="cluster market-tabs" role="group" aria-label="지도 선택">
+      <button type="button" aria-pressed={showLeading} onClick={() => switchMap('leading')}>주도 테마맵</button>
+      <button type="button" aria-pressed={!showLeading} onClick={() => switchMap('sector')}>업종맵</button>
+    </div>}
     <figure ref={figure} className="market-map">
       <figcaption className="muted">
-        {numeric(data.total_count)}종목 중 {numeric(data.classified_count)}종목 분류 · 면적은 종목 수와 평균 변동 폭을 반영합니다.
+        {showLeading ? '2종목 이상인 투자 테마의 평균 등락률입니다. 면적은 등락 폭과 방향, 거래대금, 뉴스 수를 반영합니다.'
+          : <>{showSectors ? 'KRX 업종' : '대표 분류'} · {numeric(data.total_count)}종목 중{' '}
+            {numeric(showSectors ? sectors.reduce((n, row) => n + row.count, 0) : data.classified_count)}종목 분류 · 면적은 종목 수와 평균 변동 폭을 반영합니다.</>}
       </figcaption>
-      <div className="market-map-plot" role="group" aria-label="테마별 평균 등락률" style={{ height }}
+      <div className="market-map-plot" role="group" aria-label={showSectors ? '업종별 평균 등락률' : '테마별 평균 등락률'} style={{ height }}
         onMouseLeave={() => setHovered('')}>
         {cells.map(({ tile, width: w, height: h, top, left }) => {
           const value = tile.avg_change_pct
@@ -109,12 +161,10 @@ export function ThemeMap({ data, live, title = '지금 테마맵', previous, del
           </button>
         })}
       </div>
-      <div className="cluster market-map-detail" role="status">
-        <strong>{active.theme}</strong><Pnl value={active.avg_change_pct} format={percent} />
-        <span>{numeric(active.count)}종목</span>
-        <span className="muted">대표주</span><strong>{active.leader_name}</strong>
-        <span className="muted mono">{active.leader_symbol}</span>
-      </div>
+      {source.length > 16 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? '상위 16개만 보기' : '전체 ' + source.length + '개 업종 보기'}
+      </button>}
+      <TileDetail tile={active} />
     </figure>
   </Panel>
 }

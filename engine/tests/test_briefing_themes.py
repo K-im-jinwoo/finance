@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from stock_assistant.briefing_feeds import collect_sectors
-from stock_assistant.briefing_themes import build_theme_dictionary, expand_related, summarize_themes
+from stock_assistant.briefing_theme_catalog import CATALOG
+from stock_assistant.briefing_themes import EXPANDABLE_THEMES, build_theme_dictionary, expand_related, summarize_themes
 from stock_assistant.daytrade.contracts import KST
 from stock_assistant.market_briefing import build_market_briefing
 from stock_assistant.providers.http import JsonResponse
@@ -20,6 +21,80 @@ AT = datetime(2025, 1, 3, 8, 35, tzinfo=KST)
 
 
 class ThemeTests(unittest.TestCase):
+    def test_issuer_roles_are_distinct_from_exchange_sectors_and_news_labels(self):
+        examples = {
+            "삼성전자": (["HBM", "온디바이스AI", "파운드리"], "메모리"),
+            "강원에너지": (["2차전지", "리튬", "양극재 소재"], "리튬"),
+            "뷰노": (["의료AI", "디지털헬스케어"], "의료AI 영상진단"),
+            "바이넥스": (["CDMO", "바이오시밀러"], "바이오의약품 CDMO"),
+            "지니언스": (["정보보안", "네트워크 보안"], "네트워크 접근제어"),
+            "파수": (["정보보안", "문서 보안", "AI보안"], "문서 보안"),
+            "파수AI": (["정보보안", "문서 보안", "AI보안"], "문서 보안"),
+            "라온시큐어": (["정보보안", "모바일 보안·인증"], "모바일 보안·인증"),
+            "제이케이시냅스": (["디스플레이 소재"], "디스플레이"),
+            "뉴온": (["건강기능식품 원료"], "건강기능식품 원료"),
+        }
+        names = {f"{i:06}": {"name": name} for i, name in enumerate(examples)}
+        rows = build_theme_dictionary(names, {s: {"industry": "일반서비스"} for s in names},
+                                      dict.fromkeys(names, "기계·장비"))
+        for symbol, row in rows.items():
+            tags, role = examples[names[symbol]["name"]]
+            self.assertEqual(row["themes"], tags)
+            self.assertIn(role, row["description"])
+            self.assertEqual(row["sector"], "기계·장비")
+        self.assertEqual(rows["000000"]["theme"], "반도체·HBM")
+        tags = {tag for group in CATALOG.values() for _, _, themes in group for tag in themes}
+        self.assertFalse(EXPANDABLE_THEMES - tags - CATALOG.keys())
+        self.assertTrue({"화장품", "게임", "우주·항공", "해운", "물류"} <= EXPANDABLE_THEMES)
+        self.assertTrue(all(role and themes for group in CATALOG.values() for _, role, themes in group))
+
+    def test_leading_themes_count_members_once_and_rank_movement_over_group_size(self):
+        stocks = {f"{i:06}": {"name": f"종목{i}", "sector": "일반서비스", "theme": "소프트웨어",
+                              "themes": ["정보보안", "정보보안"] if i < 5 else ["클라우드"],
+                              "turnover": 100 if i < 5 else 10**12} for i in range(205)}
+        stocks["000000"]["themes"].append("문서 보안")
+        stocks["000001"]["themes"].append("네트워크 보안")
+        stocks["000002"]["themes"].append("네트워크 보안")
+        changes = {s: Decimal(15 if int(s) < 5 else 1) for s in stocks}
+        article = {"title": "보안주 강세", "symbols": ["000001", "000002"]}
+        summary = summarize_themes(stocks, changes, "2025-01-02", [article, article])
+        self.assertEqual(summary["classified_count"], 205)
+        self.assertEqual([(t["theme"], t["count"]) for t in summary["sector_map"]], [("일반서비스", 205)])
+        top, second, large = summary["leading_themes"]
+        self.assertEqual({top["theme"], second["theme"]}, {"정보보안", "네트워크 보안"})
+        self.assertGreater(top["weight"], large["weight"])
+        self.assertEqual((large["theme"], large["count"]), ("클라우드", 200))
+        tile = next(t for t in (top, second) if t["theme"] == "정보보안")
+        self.assertEqual((tile["up_count"], tile["up_ratio_pct"], tile["news_count"]), (5, 100, 1))
+        self.assertEqual((tile["leader_symbol"], tile["leader_change_pct"]), ("000000", 15))
+        self.assertEqual(len(tile["members"]), 4)
+        self.assertEqual(summary["theme_map"][0]["theme"], "소프트웨어")
+
+    def test_broad_profile_and_krx_only_labels_do_not_expand_or_form_leading_themes(self):
+        symbols = ["000001", "000002"]
+        rows = build_theme_dictionary({}, dict.fromkeys(symbols, {"industry_code": "26111"}),
+                                      dict.fromkeys(symbols, "전기·전자"))
+        stocks = {s: dict(rows[s], symbol=s, name=s, change_pct=3) for s in symbols}
+        self.assertEqual(summarize_themes(stocks, dict.fromkeys(symbols, 3), "2025-01-02")["leading_themes"], [])
+        issues = [{"stocks": [stocks["000001"]]}]
+        expand_related(issues, stocks)
+        self.assertEqual(len(issues[0]["stocks"]), 1)
+
+    def test_specific_issue_title_excludes_peers_from_another_business_of_the_same_issuer(self):
+        securities = {"000001": {"name": "삼성전자"}, "000002": {"name": "DB하이텍"},
+                      "000003": {"name": "SK하이닉스"}, "000004": {"name": "한미반도체"}}
+        rows = build_theme_dictionary(securities, {})
+        stocks = {s: dict(rows[s], symbol=s, name=securities[s]["name"], change_pct=-i)
+                  for i, s in enumerate(rows, 1)}
+        issues = [{"title": "HBM 약세", "stocks": [stocks["000001"]]}]
+        expand_related(issues, stocks)
+        self.assertEqual([r["symbol"] for r in issues[0]["stocks"]], ["000001", "000004", "000003"])
+        self.assertTrue(all(s["relationship"] == "동반 하락" for s in issues[0]["stocks"][1:]))
+        summary = summarize_themes(stocks, {s: v["change_pct"] for s, v in stocks.items()}, "2025-01-02",
+                                   [{"title": "HBM 관련주 약세", "symbols": [], "themes": ["HBM"]}])
+        hbm = next(tile for tile in summary["leading_themes"] if tile["theme"] == "HBM")
+        self.assertEqual((hbm["leader_symbol"], hbm["up_ratio_pct"], hbm["news_count"]), ("000004", 0, 1))
+
     def test_dart_code_beats_broad_krx_sector_after_business_and_name(self):
         profiles = {"000001": {"industry_code": "26111"}, "000002": {"industry_code": "31111"},
                     "000003": {"industry_code": "261", "business": "배터리 제조"}}
@@ -57,7 +132,8 @@ class ThemeTests(unittest.TestCase):
         result = build_theme_dictionary(securities, profiles, {"000009": "의약품"}, symbols=["000009", "000010"])
         self.assertEqual(len(result), 10)
         self.assertEqual(result["000001"]["theme"], "반도체·HBM")
-        self.assertEqual(result["000002"], {"theme": "로봇·휴머노이드", "description": "로봇 제조 휴머노이드"})
+        self.assertEqual(result["000002"], {"theme": "로봇·휴머노이드", "description": "로봇 제조 휴머노이드",
+                                            "themes": ["로봇", "휴머노이드"]})
         self.assertEqual(result["000003"], {})
         self.assertEqual(result["000004"]["theme"], "자동차")
         self.assertEqual(result["000005"]["theme"], "금융·창투사")
@@ -68,7 +144,7 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(result["000010"], {})
         labels = build_theme_dictionary({"000011": {"sector": "기타"}}, {"000011": {"industry": "미분류"}},
                                         {"000011": "철강", "000012": "의약품"})
-        self.assertEqual(labels["000011"], {"theme": "철강", "description": "철강"})
+        self.assertEqual(labels["000011"], {"theme": "철강", "description": "철강", "sector": "철강", "themes": []})
         self.assertEqual(labels["000012"]["theme"], "바이오·제약")
 
     def test_rank_by_average_and_limit_map_by_weight_without_filling_empty_sides(self):

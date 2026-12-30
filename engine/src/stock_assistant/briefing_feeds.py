@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.client import HTTPException
+from inspect import signature
 import json
 import logging
 import re
@@ -10,7 +11,8 @@ from urllib.parse import quote
 
 from .daytrade.contracts import KST, instant
 from .identifiers import is_korean_security_symbol
-from .providers.http import AuthenticationError, NetworkError, ProviderError, RateLimitError, get_json, post_form_json
+from .providers.http import (AuthenticationError, NetworkError, ProviderError, RateLimitError,
+                             UpstreamSchemaError, get_json, post_form_json)
 from .providers.krx import KRX_SECURITY_ENDPOINTS
 from .providers.toss import TOSS_BASE_URL, TOSS_SOURCE, normalize_toss_candles, normalize_toss_prices
 from .repository import _intraday_candle_from_dict, _market_quote_from_dict
@@ -20,6 +22,11 @@ US_FEATURED = {"NVDA": "엔비디아", "AVGO": "브로드컴", "AMD": "AMD", "IN
 KR_MARKETS = {"KOSPI": "STK", "KOSDAQ": "KSQ"}
 INVESTORS = {"외국인": "foreign", "기관합계": "institution", "개인": "retail"}
 KRX_STAT = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+KRX_HEADERS = {
+    "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd?menuId=MDC0201",
+    "Origin": "https://data.krx.co.kr",
+    "User-Agent": "Mozilla/5.0",
+}
 TIMEOUT = 5
 SNAPSHOTS = {"PRE_MARKET": ("pre_market", 8, 30), "INTRADAY": ("intraday_snapshot", 12, 0),
              "CLOSE": ("after_hours", 18, 0)}
@@ -82,7 +89,18 @@ def _request(fetch, url, query, *, parser=None, session=None):
         stats.update(bld=endpoint, market=query.get("mktId"), investor=query.get("invstTpCd"))
     try:
         if krx:
-            response = (fetch or post_form_json)(url, form=query, timeout_seconds=TIMEOUT)
+            post = post_form_json if fetch is None else fetch
+            options = dict(form=query, headers=KRX_HEADERS, timeout_seconds=TIMEOUT)
+            if fetch is not None:
+                try:
+                    signature(fetch).bind(url, **options)
+                    for attr in ("side_effect", "_mock_wraps"):
+                        target = getattr(fetch, attr, None)
+                        if callable(target):
+                            signature(target).bind(url, **options)
+                except (TypeError, ValueError):
+                    del options["headers"]
+            response = post(url, **options)
         else:
             response = (fetch or get_json)(url, query=query, timeout_seconds=TIMEOUT)
         status = getattr(response, "status", None)
@@ -517,6 +535,29 @@ class SessionPrices:
         finally:
             self._log("collect", reason or "complete")
 
+    def _accept_prices(self, batch, rows):
+        if not isinstance(rows, list) or not rows:
+            raise UpstreamSchemaError("Toss prices result must be a non-empty array")
+        symbols = [_dict(row).get("symbol") for row in rows]
+        if (len(rows) != len(batch) or not all(isinstance(s, str) for s in symbols)
+                or set(symbols) != set(batch)):
+            self._log("prices", "symbol_set_mismatch", requested=len(batch), returned=len(rows))
+            return
+        untraded = invalid = 0
+        before = len(self.points)
+        for row in rows:
+            if "timestamp" in row and row["timestamp"] in (None, ""):
+                untraded += 1
+                continue
+            try:
+                quote, = normalize_toss_prices({"result": [row]}, observed_at=self.cutoff)
+            except (UpstreamSchemaError, ValueError, ArithmeticError, RecursionError):
+                invalid += 1
+                continue
+            self._add(quote.symbol, quote.last_price, quote.source_timestamp, quote.observed_at)
+        self._log("prices", "batch_summary", requested=len(batch), untraded=untraded,
+                  invalid=invalid, accepted=len(self.points) - before)
+
     def _collect(self, fetch, priority, clock, pause):
         if fetch is None:
             return "missing_token"
@@ -536,12 +577,7 @@ class SessionPrices:
                 if getattr(response, "status", None) != 200:
                     return "http_error"
                 self.cutoff = instant(clock())
-                quotes = normalize_toss_prices(_dict(getattr(response, "payload", None)), observed_at=self.cutoff)
-                if {q.symbol for q in quotes} == set(batch):
-                    for row in quotes:
-                        self._add(row.symbol, row.last_price, row.source_timestamp, row.observed_at)
-                else:
-                    self._log("prices", "symbol_set_mismatch", requested=len(batch), returned=len(quotes))
+                self._accept_prices(batch, _dict(getattr(response, "payload", None)).get("result"))
             except (AuthenticationError, RateLimitError, NetworkError, HTTPException, OSError) as exc:
                 return type(exc).__name__
             except (ProviderError, ValueError, ArithmeticError, RecursionError) as exc:

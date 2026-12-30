@@ -314,6 +314,43 @@ class MarketBriefingTests(unittest.TestCase):
                                             "as_of": AS_OF, **options})
         return result, prompts
 
+    def test_fractional_seconds_and_decimals_do_not_trigger_symbol_retry(self):
+        self.seed_changes([4])
+        summary = "08:35:43.144861 및 18:10:01.896990 기준 12.345678"
+        result, prompts = self.run_processes([self.response(summary)])
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual(result["summary"], summary)
+
+    def test_prompt_truncates_iso_time_without_changing_evidence(self):
+        self.seed_changes([4])
+        cutoff = AS_OF.replace(microsecond=896990)
+        published = cutoff.replace(minute=35, microsecond=144861)
+        self.data.put("recent_archive_article", "100001", {"title": "시장 소식",
+                      "published_at": published.isoformat()}, observed_at=cutoff)
+        result, (prompt,) = self.run_processes([self.response("시장 요약")], as_of=cutoff)
+        cutoff_utc = cutoff.astimezone(timezone.utc)
+        self.assertEqual(result["as_of"], cutoff_utc.isoformat())
+        article = result["sources"]["news"][0]
+        self.assertEqual(article["published_at"], published.isoformat())
+        self.assertEqual(datetime.fromisoformat(article["observed_at"]), cutoff)
+        for stamp in (cutoff_utc, published):
+            self.assertIn(stamp.isoformat(timespec="seconds"), prompt)
+            self.assertNotIn(stamp.isoformat(), prompt)
+
+    def test_unknown_symbol_retries_once_and_still_rejects_unrepaired_codes(self):
+        self.seed_changes([4])
+        for text in ("999999", "(999999)", "삼성전자.999999"):
+            with self.subTest(text=text):
+                result, prompts = self.run_processes([self.response(text), self.response("시장 요약")])
+                self.assertEqual(len(prompts), 2)
+                self.assertIn("summary / unknown_symbol", prompts[1])
+                self.assertEqual(result["generator"], "HERMES_AI")
+                self.assertEqual(result["summary"], "시장 요약")
+        result, prompts = self.run_processes([self.response("999999")] * 2)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(result["generator"], "FALLBACK_EVIDENCE")
+
     def test_retry_repairs_json_and_numeric_failures_without_refetching(self):
         self.seed_changes([4])
         for failure in (b"bad-json-private", self.response("private-reply 100001 87% 상승")):

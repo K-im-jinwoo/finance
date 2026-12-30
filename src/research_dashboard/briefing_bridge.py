@@ -2,6 +2,7 @@
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import math
+import re
 
 from stock_assistant.briefing_feeds import SNAPSHOTS, clean_market_overview, clean_us_market
 from stock_assistant.daytrade.contracts import KST
@@ -74,10 +75,52 @@ def _rows(rows, limit, text, *, required=(), numbers=()):
     return result
 
 
+def _label(value, limit=40):
+    return (_utf8(value) and 0 < len(value) <= limit and value == value.strip()
+            and not re.search(r"[\x00-\x1f\x7f<>]", value))
+
+
 def _stocks(rows, limit=5):
-    return _rows(rows, limit, {"symbol": 12, "name": 64, "description": 100, "reason": 200, "theme": 80,
-                               "relationship": 16},
-                 required=("symbol", "name"), numbers=("change_pct", "turnover"))
+    result = []
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or not is_korean_security_symbol(row.get("symbol")):
+            continue
+        clean = _rows([row], 1, {"symbol": 12, "name": 64, "description": 100, "reason": 200, "theme": 80,
+                                  "relationship": 16}, required=("symbol", "name"), numbers=("change_pct", "turnover"))
+        if not clean:
+            continue
+        item = clean[0]
+        if _label(row.get("sector")):
+            item["sector"] = row["sector"]
+        tags = row.get("themes")
+        if isinstance(tags, list) and len(tags) <= 8 and all(_label(tag) for tag in tags):
+            item["themes"] = list(dict.fromkeys(tags))
+        result.append(item)
+        if len(result) == limit:
+            break
+    return result
+
+
+def _data_status(row, phase, fields, cutoff):
+    """Only surface status keys supplied by V1, reconciled with what survived validation."""
+    result = {}
+    local = cutoff.astimezone(KST)
+    day = local.date().isoformat()
+    if _count(row.get("news_count")) is not None:
+        headlines = fields.get("disclosures_news", [])
+        news = sum(item["kind"] == "NEWS" for item in headlines)
+        # The mixed disclosures/news card can show only five headlines.
+        result["news_count"] = max(news, row["news_count"]) if news and len(headlines) == 5 else news
+    if _count(row.get("schedule_count")) is not None and row["schedule_count"] <= 32:
+        result["schedule_count"] = sum(event["date"] > day if phase == "CLOSE" else event["date"] == day
+                                       for event in fields.get("schedule", []))
+    if type(row.get("distribution_present")) is bool:
+        result["distribution_present"] = fields.get("distribution", {}).get("present", False)
+    if phase == "CLOSE" and row.get("after_hours") in ("PENDING", "OBSERVED", "UNAVAILABLE"):
+        section, hour, minute = SNAPSHOTS[phase]
+        result["after_hours"] = ("OBSERVED" if fields.get(section, {}).get("present") else
+                                 "PENDING" if local.time() < time(hour, minute) else "UNAVAILABLE")
+    return result
 
 
 def _distribution(row, day):
@@ -125,6 +168,48 @@ def _upper_limits(row, day):
             "others": [name[:64] for name in others[:500] if _utf8(name)] if isinstance(others, list) else []}
 
 
+def _map_tiles(rows, classified, *, leading):
+    result = {}
+    for row in rows if isinstance(rows, list) else ():
+        if (not isinstance(row, dict) or not _label(row.get("theme")) or row["theme"] in result
+                or not is_korean_security_symbol(row.get("leader_symbol")) or not _label(row.get("leader_name"), 64)):
+            continue
+        count, up, news = (_count(row.get(key)) for key in ("count", "up_count", "news_count"))
+        avg, weight, ratio, leader = (_finite(row.get(key)) for key in
+                                       ("avg_change_pct", "weight", "up_ratio_pct", "leader_change_pct"))
+        if (not count or count > classified or (leading and count < 2)
+                or up is None or up > count or news is None
+                or avg is None or not -100 <= avg <= 10000 or weight is None or not 0 < weight <= 10**9
+                or ratio is None or not 0 <= ratio <= 100 or abs(ratio - 100 * up / count) > 0.050001
+                or leader is None or not -100 <= leader <= 10000):
+            continue
+        members = row.get("members")
+        if not isinstance(members, list) or not 1 <= len(members) <= min(count, 4):
+            continue
+        clean = []
+        for member in members:
+            if (not isinstance(member, dict) or not is_korean_security_symbol(member.get("symbol"))
+                    or not _label(member.get("name"), 64) or _finite(member.get("change_pct")) is None
+                    or not -100 <= member["change_pct"] <= 10000):
+                break
+            clean.append({key: member[key] for key in ("symbol", "name", "change_pct")})
+        if (len(clean) != len(members) or len({item["symbol"] for item in clean}) != len(members)
+                or clean[0] != {"symbol": row["leader_symbol"], "name": row["leader_name"], "change_pct": leader}):
+            continue
+        if len(clean) == count:
+            # The engine independently rounds constituent rates and the raw mean to 2 decimals.
+            rates = [item["change_pct"] for item in clean]
+            if sum(rate > 0 for rate in rates) != up or abs(sum(rates) / count - avg) > 0.010001:
+                continue
+        result[row["theme"]] = {"theme": row["theme"], "leader_symbol": row["leader_symbol"],
+                                "leader_name": row["leader_name"], "leader_change_pct": leader,
+                                "count": count, "up_count": up, "up_ratio_pct": ratio, "news_count": news,
+                                "avg_change_pct": avg, "weight": weight, "members": clean}
+        if len(result) == (16 if leading else 64):
+            break
+    return list(result.values())
+
+
 def _themes(section, cutoff):
     session = _date(section.get("session"))
     classified, total = _count(section.get("classified_count")), _count(section.get("total_count"))
@@ -147,6 +232,9 @@ def _themes(section, cutoff):
                 continue
             tiles.setdefault(tile["theme"], tile)
         result[key] = list(tiles.values())
+    for key in ("leading_themes", "sector_map"):
+        if isinstance(section.get(key), list):
+            result[key] = _map_tiles(section[key], classified, leading=key == "leading_themes")
     return result if result["theme_map"] else {"present": False}
 
 
@@ -246,6 +334,10 @@ def _details(record):
         ]
     if isinstance(record.get("schedule"), list):
         fields["schedule"] = _schedule(record["schedule"])
+    if isinstance(record.get("data_status"), dict):
+        status = _data_status(record["data_status"], record["phase"], fields, cutoff)
+        if status:
+            fields["data_status"] = status
     movers = record.get("movers")
     if isinstance(movers, dict):
         fields["movers"] = {key: _stocks(movers.get(key)) for key in ("gainers", "losers", "turnover")}

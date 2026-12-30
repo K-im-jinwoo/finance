@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { unavailableReason } from '../api/phaseB'
 import {
   BriefingHeader, headline, Issues, issueTitles, markets, phaseKeys, phases, useBriefings, type Briefing, type MarketKey, type Phase,
@@ -61,7 +61,7 @@ const buyGroups = [
 function ThemeLeaders({ themes }: { themes: ThemeSummary }) {
   return <>
     <span className="muted">{themes.session} · 분류 종목 동일가중 평균</span>
-    {([['강한 테마', themes.strong_themes], ['약한 테마', themes.weak_themes]] as const).map(([label, rows]) =>
+    {([['강한 테마', themes.strong_themes ?? []], ['약한 테마', themes.weak_themes ?? []]] as const).map(([label, rows]) =>
       <div className="cluster" key={label}>
         <h3>{label}</h3>
         {rows.length ? rows.map(row =>
@@ -74,6 +74,7 @@ function ThemeLeaders({ themes }: { themes: ThemeSummary }) {
 function DomesticMarket({ item }: { item: Briefing }) {
   const overview = item.market_overview
   const themes = item.phase === 'PRE_MARKET' && item.theme_summary?.present
+    && (item.theme_summary.strong_themes?.length || item.theme_summary.weak_themes?.length)
     ? <ThemeLeaders themes={item.theme_summary} /> : null
   if (!overview?.present) return themes && <Panel title={marketTitles[item.phase]}>{themes}</Panel>
   const flows = marketKeys.filter(key => overview.investor_flow[key])
@@ -88,8 +89,8 @@ function DomesticMarket({ item }: { item: Briefing }) {
             {index.as_of && <time className="muted" dateTime={index.as_of}>{kst(index.as_of).slice(-5)} KST 시세</time>}
           </div>
           <div className="cluster"><strong>{numeric(index.value)}</strong><Pnl value={index.change_pct} format={percent} /></div>
-          <div className="cluster muted">종목 평균 {index.stock_count != null && <span>({numeric(index.stock_count)}종목)</span>}
-            <Pnl value={index.equal_avg_pct} format={percent} emptyText="자료 없음" /></div>
+          {index.equal_avg_pct != null && <div className="cluster muted">종목 평균 {index.stock_count != null && <span>({numeric(index.stock_count)}종목)</span>}
+            <Pnl value={index.equal_avg_pct} format={percent} /></div>}
         </div>
       })}
     </div>
@@ -99,7 +100,7 @@ function DomesticMarket({ item }: { item: Briefing }) {
         {flows.map(key => <tr key={key}>
           <td>{markets[key]}</td>
           {(['foreign', 'institution', 'retail'] as const).map(investor =>
-            <td key={investor}><Pnl value={overview.investor_flow[key]?.[investor]} format={summaryMoney} emptyText="자료 없음" /></td>)}
+            <td key={investor}><Pnl value={overview.investor_flow[key]?.[investor]} format={summaryMoney} emptyText="—" /></td>)}
         </tr>)}
       </Table>
     </>}
@@ -153,25 +154,24 @@ function UpperLimits({ item }: { item: Briefing }) {
     {limits.leaders.map(stock => <div className="market-entry" key={stock.symbol}>
       <div className="cluster"><strong>{stock.name}</strong><span className="mono muted">{stock.symbol}</span>
         <Pnl value={stock.change_pct} format={percent} /></div>
-      <p>{stock.reason}</p>
+      {stock.reason && <p>{stock.reason}</p>}
     </div>)}
     {!!limits.others.length && <p className="muted">그 외 · {limits.others.join(', ')}</p>}
   </Panel>
 }
 
 function News({ item }: { item: Briefing }) {
-  if (!item.news_keywords && !item.disclosures_news) return null
+  if (!item.news_keywords?.length && !item.disclosures_news?.length) return null
   return <div className="market-pair">
-    <Panel title="지금 뉴스 키워드 TOP 4">
-      {item.news_keywords?.length ? item.news_keywords.map((row, index) =>
+    {!!item.news_keywords?.length && <Panel title="지금 뉴스 키워드 TOP 4">
+      {item.news_keywords.map((row, index) =>
         <div className="market-entry" key={row.keyword}>
           <strong><span className="market-number">{index + 1}</span> {row.keyword}</strong>
           <p>{row.summary}</p>
-        </div>) : <Empty>{item.disclosures_news?.some(row => row.kind === 'NEWS')
-          ? '키워드 자료 없음' : '오늘 새로 나온 뉴스는 안 보여요'}</Empty>}
-    </Panel>
-    <Panel title="오늘 나온 공시·뉴스">
-      {item.disclosures_news?.length ? item.disclosures_news.map((row, index) =>
+        </div>)}
+    </Panel>}
+    {!!item.disclosures_news?.length && <Panel title="오늘 나온 공시·뉴스">
+      {item.disclosures_news.map((row, index) =>
         <div className="market-entry" key={index}>
           <div className="cluster">
             <Badge>{row.kind === 'DISCLOSURE' ? '공시' : '뉴스'}</Badge>
@@ -181,8 +181,8 @@ function News({ item }: { item: Briefing }) {
           </div>
           <p>{row.title}</p>
           {row.summary && row.summary !== row.title && <p className="muted">{row.summary}</p>}
-        </div>) : <Empty>자료 없음</Empty>}
-    </Panel>
+        </div>)}
+    </Panel>}
   </div>
 }
 
@@ -216,8 +216,8 @@ function Followup({ item }: { item: Briefing }) {
     {item.issue_followup.map(row => <div key={row.symbol} className="market-comparison">
       <div><strong>{row.name}</strong><p className="muted">{row.theme}</p></div>
       <div className="cluster">
-        <Pnl value={row.prev_pct} format={percent} emptyText="자료 없음" /> →
-        <Pnl value={row.current_pct} format={percent} emptyText="자료 없음" />
+        <Pnl value={row.prev_pct} format={percent} emptyText="—" /> →
+        <Pnl value={row.current_pct} format={percent} emptyText="—" />
         {timed && row.prev_pct != null && row.current_pct != null && <Badge>
           변화 <Pnl value={Math.round((row.current_pct - row.prev_pct) * 100) / 100} format={value => numeric(value, '%p')} />
         </Badge>}
@@ -230,14 +230,30 @@ function Schedule({ item }: { item: Briefing }) {
   if (!item.schedule) return null
   const close = item.phase === 'CLOSE'
   const rows = item.schedule.filter(row => close ? row.date > dayOf(item) : row.date === dayOf(item))
+  if (!rows.length) return null
   return <Panel title={close ? '내일부터 일정' : '오늘 일정'}>
-    {rows.length ? rows.map((row, index) => <div className="cluster" key={index}>
+    {rows.map((row, index) => <div className="cluster" key={index}>
       <time className="muted mono" dateTime={row.date}>{row.date} {row.time}</time>
       {row.kind === 'IPO' && <Badge>IPO</Badge>}
       {row.kind === 'LISTING' && <Badge>신규상장</Badge>}
       <strong>{row.label}</strong>
-    </div>) : <Empty>자료 없음</Empty>}
+    </div>)}
   </Panel>
+}
+
+function DataStatus({ item }: { item: Briefing }) {
+  const status = item.data_status
+  if (!status || !Object.keys(status).length) return null
+  const afterHours = { PENDING: '18:00 관측 전', OBSERVED: '18:00 관측 완료', UNAVAILABLE: '미관측' }
+  return <details className="system-details market-data-status">
+    <summary>데이터 상태</summary>
+    <div className="cluster">
+      {status.news_count != null && <Badge>당일 뉴스 {numeric(status.news_count)}건</Badge>}
+      {status.schedule_count != null && <Badge>{item.phase === 'CLOSE' ? '내일부터' : '오늘'} 일정 {numeric(status.schedule_count)}건</Badge>}
+      {status.distribution_present != null && <Badge>등락 분포 {status.distribution_present ? '집계 완료' : '미집계'}</Badge>}
+      {status.after_hours && <Badge>시간외 {afterHours[status.after_hours]}</Badge>}
+    </div>
+  </details>
 }
 
 function Detail({ item }: { item: Briefing }) {
@@ -254,7 +270,7 @@ function Detail({ item }: { item: Briefing }) {
   </Panel>
   const previous = !!item.theme_summary?.present && item.theme_summary.session !== dayOf(item)
   const map = item.theme_summary?.present && <ThemeMap data={item.theme_summary}
-    title={intraday && previous ? '직전 거래일 테마맵' : close ? '오늘 테마맵' : '지금 테마맵'} previous={previous}
+    title={previous ? '직전 거래일 테마맵' : intraday ? '지금 테마맵' : '오늘 테마맵'} previous={previous}
     delayed={item.theme_summary.delayed}
     live={intraday && !previous && !!item.intraday_snapshot?.present} />
   const extras = [
@@ -275,12 +291,13 @@ function Detail({ item }: { item: Briefing }) {
     {pre && <><SnapshotCard item={item} /><UsMarket item={item} /></>}
     <DomesticMarket item={item} />
     {pre ? checklist : <Breadth item={item} />}
-    {intraday && map}
+    {!close && map}
     {issues}
     {intraday && <><Followup item={item} /><News item={item} /></>}
     {close && <>{map}<UpperLimits item={item} /></>}
     {!pre && checklist}
     {!intraday && <Schedule item={item} />}
+    <DataStatus item={item} />
     {!!extras.length && <details className="system-details">
       <summary>보조 자료</summary>
       <div className="stack">{extras.map((section, i) => <div key={i}>{section}</div>)}</div>
@@ -297,6 +314,15 @@ export default function Market() {
   const [phase, setPhase] = useState<Phase | 'ALL'>('ALL')
   const [historyId, setHistoryId] = useState<string>()
   const heading = useRef<HTMLHeadingElement>(null)
+  const archive = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    const desktop = window.matchMedia?.('(min-width: 1100px)')
+    if (!desktop || !archive.current) return
+    const resize = () => { if (archive.current) archive.current.open = desktop.matches }
+    resize()
+    desktop.addEventListener('change', resize)
+    return () => desktop.removeEventListener('change', resize)
+  }, [!!history.length])
   const item = historyId != null ? history.find(entry => entry.id === historyId)
     : phase === 'ALL' ? latest : current.find(entry => entry.phase === phase) ?? history.find(entry => entry.phase === phase)
   const days = new Map<string, typeof history>()
@@ -306,30 +332,47 @@ export default function Market() {
     days.get(day)?.push(entry)
   }
 
+  function chooseHistory(id: string) {
+    setHistoryId(id)
+    if (archive.current && window.matchMedia?.('(max-width: 1099px)').matches) archive.current.open = false
+    heading.current?.focus()
+  }
+
   return <div className="stack market-page">
-    <h1 ref={heading} tabIndex={-1}>증시</h1>
-    <div className="cluster market-tabs" role="group" aria-label="브리핑 시간대">
-      {(['ALL', ...phaseKeys] as const).map(key => <button key={key} aria-pressed={historyId == null && phase === key}
-        onClick={() => { setHistoryId(undefined); setPhase(key) }}>
-        {key === 'ALL' ? '전체 최신' : phases[key]}
-      </button>)}
+    <div className="page-heading">
+      <h1 ref={heading} tabIndex={-1}>증시</h1>
+      <div className="cluster market-tabs" role="group" aria-label="브리핑 시간대">
+        {(['ALL', ...phaseKeys] as const).map(key => <button key={key} aria-pressed={historyId == null && phase === key}
+          onClick={() => { setHistoryId(undefined); setPhase(key) }}>
+          {key === 'ALL' ? '전체 최신' : phases[key]}
+        </button>)}
+      </div>
     </div>
     <ResourceState loading={loading} error={error} />
-    {data && !item && <Empty>{historyId != null ? '이력이 갱신됐습니다. 다른 브리핑을 선택해 주세요.'
-      : unavailableReason(data.reason, '저장된 브리핑이 없습니다.')}</Empty>}
-    {item && <Detail key={item.id ?? item.phase + item.as_of} item={item} />}
-    {!!history.length && <Panel title="최근 브리핑 이력">
-      {Array.from(days, ([day, entries]) => <div className="market-day" role="group" aria-label={day} key={day}>
-        <h3>{day}</h3>
-        {entries.sort((a, b) => phaseKeys.indexOf(b.phase) - phaseKeys.indexOf(a.phase)).map(entry =>
-          <button className="market-history" key={entry.id}
-            aria-pressed={entry.id === item?.id || (!item?.id && item?.phase === entry.phase && entry.as_of === item.as_of)}
-            onClick={() => { setHistoryId(entry.id); heading.current?.focus() }}>
-            <strong>{phases[entry.phase]}</strong>
-            <time className="mono muted" dateTime={entry.as_of}>{kst(entry.as_of).slice(-5)} KST</time>
-            <span>{headline(entry)}</span>
-          </button>)}
-      </div>)}
-    </Panel>}
+    <div className="market-layout">
+      {!!history.length && <aside className="market-archive" aria-label="브리핑 이력">
+        <details className="system-details" ref={archive} open>
+          <summary>최근 브리핑 이력</summary>
+          <div className="stack">
+            {Array.from(days, ([day, entries]) => <div className="market-day" role="group" aria-label={day} key={day}>
+              <h3>{day}</h3>
+              {entries.sort((a, b) => phaseKeys.indexOf(b.phase) - phaseKeys.indexOf(a.phase)).map(entry =>
+                <button className="market-history" key={entry.id}
+                  aria-pressed={entry.id === item?.id || (!item?.id && item?.phase === entry.phase && entry.as_of === item.as_of)}
+                  onClick={() => chooseHistory(entry.id)}>
+                  <strong>{phases[entry.phase]}</strong>
+                  <time className="mono muted" dateTime={entry.as_of}>{kst(entry.as_of).slice(-5)} KST</time>
+                  <span>{headline(entry)}</span>
+                </button>)}
+            </div>)}
+          </div>
+        </details>
+      </aside>}
+      <article className="stack market-article" aria-label="브리핑 본문">
+        {data && !item && <Empty>{historyId != null ? '이력이 갱신됐습니다. 다른 브리핑을 선택해 주세요.'
+          : unavailableReason(data.reason, '저장된 브리핑이 없습니다.')}</Empty>}
+        {item && <Detail key={item.id ?? item.phase + item.as_of} item={item} />}
+      </article>
+    </div>
   </div>
 }

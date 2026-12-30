@@ -1,47 +1,45 @@
-"""One primary theme per issuer, with prices and attribution kept separate."""
+"""Issuer classifications, V1 summaries and observed investment-theme peers."""
 from collections import defaultdict
 from decimal import Decimal
 import re
 
+from .briefing_theme_catalog import ALIASES, CATALOG
 from .identifiers import is_korean_security_symbol
 
 
-# Specific business terms precede broad industry labels. The names are exact
-# aliases, not substring matches (e.g. a newspaper name must not imply shipbuilding).
-THEMES = (
-    ("반도체·HBM", ("반도체", "HBM", "DRAM", "D램", "낸드플래시", "파운드리", "웨이퍼"),
-     ("삼성전자", "SK하이닉스", "한미반도체", "리노공업", "테크윙", "이오테크닉스", "원익IPS", "HPSP", "DB하이텍")),
-    ("로봇·휴머노이드", ("로봇", "로보틱스", "휴머노이드", "협동로봇"),
-     ("두산로보틱스", "레인보우로보틱스", "로보티즈", "유진로봇", "로보스타", "에스피지")),
-    ("원전", ("원자력", "원전", "소형모듈원자로", "SMR"),
-     ("두산에너빌리티", "한전기술", "한전KPS", "우리기술")),
-    ("방산", ("방산", "방위산업", "유도무기", "항공우주", "군용기", "무기및총포탄"),
-     ("한화에어로스페이스", "LIG넥스원", "한화시스템", "한국항공우주", "현대로템", "풍산")),
-    ("조선", ("조선업", "조선기자재", "선박", "해양플랜트", "조선"),
-     ("HD한국조선해양", "HD현대중공업", "한화오션", "삼성중공업", "HD현대미포", "한화엔진")),
-    ("2차전지·리튬", ("이차전지", "2차전지", "배터리", "축전지", "리튬", "양극재", "음극재", "전해액"),
-     ("LG에너지솔루션", "삼성SDI", "에코프로", "에코프로비엠", "포스코퓨처엠", "엘앤에프", "엔켐")),
-    ("바이오·제약", ("바이오", "제약", "생명공학", "의약품", "신약", "의료기기", "의약"),
-     ("삼성바이오로직스", "셀트리온", "알테오젠", "유한양행", "한미약품", "녹십자", "리가켐바이오")),
-    ("보안·AI소프트웨어", ("보안", "사이버", "인공지능", "AI소프트웨어", "소프트웨어", "클라우드", "정보보호"),
-     ("안랩", "라온시큐어", "이스트소프트", "더존비즈온", "한글과컴퓨터", "솔트룩스", "알체라")),
-    ("전력기기", ("변압기", "배전반", "전력기기", "전력케이블", "송전", "전선", "전력설비"),
-     ("HD현대일렉트릭", "효성중공업", "LS ELECTRIC", "대한전선", "제룡전기", "일진전기")),
-    ("건설", ("건설", "토목", "건축", "시멘트"), ("현대건설", "대우건설", "GS건설", "DL이앤씨", "HDC현대산업개발")),
-    ("금융·창투사", ("금융", "은행", "보험", "증권", "창투", "창업투자", "벤처캐피탈", "벤처투자"),
-     ("KB금융", "하나금융지주", "신한지주", "우리금융지주", "삼성화재", "미래에셋증권", "아주IB투자")),
-    ("희토류·소재", ("희토류", "희소금속", "영구자석", "비철금속", "신소재", "첨단소재"),
-     ("유니온머티리얼", "동국알앤에스", "고려아연", "쎄노텍")),
-    ("자동차", ("자동차", "차량부품", "자율주행"), ("현대차", "기아", "현대모비스", "HL만도", "현대위아")),
-    ("인터넷·게임", ("인터넷", "게임", "온라인플랫폼"), ("NAVER", "카카오", "크래프톤", "엔씨소프트", "넷마블")),
-    ("엔터·미디어", ("엔터테인먼트", "영상제작", "영화", "방송", "음반"), ("하이브", "에스엠", "JYP Ent.", "와이지엔터테인먼트")),
-    ("화장품", ("화장품", "뷰티"), ("아모레퍼시픽", "코스맥스", "한국콜마", "에이피알")),
-    ("철강", ("철강", "제철", "강관"), ("POSCO홀딩스", "현대제철", "동국제강")),
-    ("정유·화학", ("정유", "석유화학", "화학"), ("S-Oil", "롯데케미칼", "금호석유화학")),
-    ("운송·물류", ("해운", "항공운송", "물류", "운수창고"), ("HMM", "팬오션", "대한항공", "CJ대한통운")),
-    ("통신", ("통신업", "이동통신", "통신장비"), ("SK텔레콤", "KT", "LG유플러스")),
-)
-BY_NAME = {name.casefold(): theme for theme, _, names in THEMES for name in names}
+# Keep the V1 buckets separate from actual investment themes. A KSIC or KRX
+# classification alone must never create a relationship between two issuers.
+_PRIMARY_TERMS = {
+    "반도체·HBM": ("반도체", "HBM", "DRAM", "D램", "낸드플래시", "파운드리", "웨이퍼"),
+    "로봇·휴머노이드": ("로봇", "로보틱스", "휴머노이드", "협동로봇"),
+    "원전": ("원자력", "원전", "소형모듈원자로", "SMR"),
+    "방산": ("방산", "방위산업", "유도무기", "항공우주", "군용기", "무기및총포탄"),
+    "조선": ("조선업", "조선기자재", "선박", "해양플랜트", "조선"),
+    "2차전지·리튬": ("이차전지", "2차전지", "배터리", "축전지", "리튬", "양극재", "음극재", "전해액"),
+    "바이오·제약": ("바이오", "제약", "생명공학", "의약품", "신약", "의료기기", "의약", "의료AI", "CDMO"),
+    "보안·AI소프트웨어": ("보안", "사이버", "인공지능", "AI소프트웨어", "소프트웨어", "클라우드", "정보보호", "접근제어"),
+    "전력기기": ("변압기", "배전반", "전력기기", "전력케이블", "송전", "전선", "전력설비"),
+    "건설": ("건설", "토목", "건축", "시멘트"),
+    "금융·창투사": ("금융", "은행", "보험", "증권", "창투", "창업투자", "벤처캐피탈", "벤처투자"),
+    "희토류·소재": ("희토류", "희소금속", "영구자석", "비철금속", "신소재", "첨단소재"),
+    "자동차": ("자동차", "차량부품", "자율주행"),
+    "인터넷·게임": ("인터넷", "게임", "온라인플랫폼"),
+    "엔터·미디어": ("엔터테인먼트", "영상제작", "영화", "방송", "음반"),
+    "화장품": ("화장품", "뷰티"),
+    "철강": ("철강", "제철", "강관"),
+    "정유·화학": ("정유", "석유화학", "화학"),
+    "운송·물류": ("해운", "항공운송", "물류", "운수창고"),
+    "통신": ("통신업", "이동통신", "통신장비"),
+    "우주·항공": ("위성통신", "인공위성"),
+    "건강기능식품": ("건강기능식품",),
+    "디스플레이 소재": ("디스플레이소재", "OLED소재"),
+}
+_BY_ISSUER = {name.casefold(): (primary, role, tags)
+              for primary, rows in CATALOG.items() for name, role, tags in rows}
+for alias, canonical in ALIASES.items():
+    _BY_ISSUER[alias.casefold()] = _BY_ISSUER[canonical.casefold()]
+BY_NAME = {name: row[0] for name, row in _BY_ISSUER.items()}
+THEMES = tuple((label, terms, tuple(row[0] for row in CATALOG[label])) for label, terms in _PRIMARY_TERMS.items())
 INDUSTRY_PREFIXES = {
     "261": "반도체·HBM", "311": "조선", "282": "2차전지·리튬", "21": "바이오·제약",
     "20423": "화장품", "29271": "반도체·HBM", "29280": "로봇·휴머노이드",
@@ -81,63 +79,166 @@ def _theme(text):
     return next((theme for theme, terms, _ in THEMES if any(term in compact for term in terms)), "")
 
 
-def build_theme_dictionary(securities, profiles, sectors=None, *, symbols=()):
-    """Cover the whole input universe. Unclassified securities retain an empty mapping."""
+# External labels are normalized to the same vocabulary as the issuer catalog.
+_DETAIL = {tag for _, _, tags in _BY_ISSUER.values() for tag in tags}
+_THEME_ALIASES = {
+    "보안주(정보)": "정보보안", "정보보호": "정보보안", "사이버보안": "정보보안",
+    "의료AI(의료인공지능)": "의료AI", "바이오인식(생체인식)": "모바일 보안·인증",
+    "2차전지(소재/부품)": "2차전지", "2차전지(장비)": "2차전지", "이차전지": "2차전지",
+    "양극재": "양극재 소재", "원자력발전": "원전", "원전관련주": "원전",
+    "원자력발전소해체": "원전", "소형모듈원자로(SMR)": "SMR", "전력설비": "전력기기",
+    "로봇(산업용/협동로봇등)": "로봇", "휴머노이드로봇": "휴머노이드",
+    "온디바이스AI": "온디바이스AI", "HBM(고대역폭메모리)": "HBM",
+    "반도체장비": "반도체 소부장", "반도체재료/부품": "반도체 소부장",
+    "방위산업/전쟁및테러": "방산", "우주항공산업": "우주·항공",
+    "화장품·뷰티": "화장품", "모바일게임(스마트폰)": "모바일 게임",
+    "인터넷대표주": "인터넷 플랫폼", "종합물류": "물류", "항공/저가항공사(LCC)": "항공운송",
+    "자율주행차": "자율주행", "희귀금속(희토류등)": "희토류", "엔터테인먼트": "K팝",
+}
+_NORMALIZED = {label.replace(" ", "").casefold(): label for label in _DETAIL}
+_NORMALIZED.update({k.casefold(): v for k, v in _THEME_ALIASES.items()})
+# Combined labels remain readable for old callers. Newly classified stocks always
+# carry explicit tags, so e.g. an airline and a courier do not expand together.
+EXPANDABLE_THEMES = _DETAIL | {"2차전지·리튬", "로봇·휴머노이드", "인터넷·게임", "운송·물류"}
+_BUSINESS_TERMS = {
+    "정보보안": ("정보보안", "정보보호", "접근제어", "문서보안", "네트워크보안", "모바일보안"),
+    "의료AI": ("의료AI", "의료인공지능"), "CDMO": ("CDMO",), "바이오시밀러": ("바이오시밀러",),
+    "2차전지": ("이차전지", "2차전지", "배터리", "양극재", "음극재", "전해액"),
+    "리튬": ("리튬",), "양극재 소재": ("양극재",), "HBM": ("HBM", "고대역폭메모리"),
+    "반도체 소부장": ("반도체장비", "반도체소재"), "파운드리": ("파운드리",),
+    "로봇": ("로봇", "로보틱스"), "휴머노이드": ("휴머노이드",), "SMR": ("SMR", "소형모듈원자로"),
+    "원전": ("원자력", "원전"), "조선": ("선박건조", "조선업"), "전력기기": ("전력기기", "변압기"),
+    "변압기": ("변압기",), "화장품": ("화장품",), "게임": ("게임개발", "모바일게임"),
+    "자동차부품": ("자동차부품",), "자율주행": ("자율주행",), "우주·항공": ("인공위성", "항공기부품"),
+    "건강기능식품 원료": ("건강기능식품원료",), "디스플레이 소재": ("디스플레이소재",),
+}
+
+
+def investment_label(raw):
+    return _NORMALIZED.get(_text(raw).replace(" ", "").casefold(), "")
+
+
+def investment_themes(stock):
+    """Only explicit, detailed tags justify a peer. Never infer them from a sector."""
+    if "themes" in stock:
+        tags = stock["themes"]
+        if not isinstance(tags, (list, tuple)):
+            return ()
+        return tuple(dict.fromkeys(t for t in tags if isinstance(t, str) and t in _DETAIL))
+    label = stock.get("theme")
+    if not stock.get("sector") and label in EXPANDABLE_THEMES:
+        return (label,)
+    return ()
+
+
+def build_theme_dictionary(securities, profiles, sectors=None, *, symbols=(), external_themes=None):
+    """Preserve the V1 primary label. Unknown symbols retain an empty mapping."""
     result = {}
     sectors = sectors or {}
-    for symbol in sorted(set(securities) | set(profiles) | set(sectors) | set(symbols)):
-        if not is_korean_security_symbol(symbol):
-            continue
+    external_themes = external_themes or {}
+    universe = set(securities) | set(profiles) | set(sectors) | set(symbols) | set(external_themes)
+    for symbol in sorted(filter(is_korean_security_symbol, universe)):
         profile, security = profiles.get(symbol, {}), securities.get(symbol, {})
         rows = (profile, security)
         business = _first(rows, ("business_description", "business", "main_business", "business_area", "description"))
-        industry = _first((*rows, {"sector": sectors.get(symbol)}), ("industry_name", "industry", "sector", "induty_name"))
+        sector = _first(({"sector": sectors.get(symbol)}, security, profile), ("sector", "krx_sector"))
+        industry = _first(rows, ("industry_name", "industry", "induty_name")) or sector
         if not industry and (profile.get("kind") == "FINANCIAL" or security.get("company_kind") == "FINANCIAL"):
             industry = "금융업"
         label = _first(rows, ("theme",))
         code = _first(rows, ("industry_code", "induty_code"))
-        name = _text(security.get("name")).casefold()
-        theme = _theme(label) or label or _theme(business) or BY_NAME.get(name)
+        name = _first((security, profile), ("name", "corp_name")).casefold()
+        primary, role, catalog_tags = _BY_ISSUER.get(name, ("", "", ()))
+        tags = list(catalog_tags)
+        if not tags and business:
+            compact = business.upper().replace(" ", "")
+            tags.extend(tag for tag, terms in _BUSINESS_TERMS.items() if any(t in compact for t in terms))
+        for source in ([label], profile.get("themes"), security.get("themes"), external_themes.get(symbol)):
+            if isinstance(source, (list, tuple)):
+                tags.extend(tag for value in source[:8] if (tag := investment_label(value)))
+        tags = list(dict.fromkeys(tags))[:8]
+        theme = _theme(label) or label or _theme(business) or primary or (tags[0] if tags else "")
         if not theme and code.isdigit():
             theme = next((INDUSTRY_PREFIXES[code[:n]] for n in range(min(len(code), 5), 1, -1)
                           if code[:n] in INDUSTRY_PREFIXES), "")
         theme = (theme or _theme(industry) or industry)[:40]
-        description = business or industry or (f"{theme} 관련 업종" if theme else "")
-        result[symbol] = {k: v for k, v in (("theme", theme), ("description", description)) if v}
+        description = role or business or industry
+        row = {k: v for k, v in (("theme", theme), ("description", description), ("sector", sector[:40])) if v}
+        if theme:
+            row["themes"] = tags
+        result[symbol] = row
     return result
 
 
-def summarize_themes(stocks, changes, session):
-    groups = defaultdict(list)
+def summarize_themes(stocks, changes, session, news=()):
+    primary, detailed, sectors = defaultdict(list), defaultdict(list), defaultdict(list)
+    rates = {}
     for symbol, pct in changes.items():
-        theme = stocks[symbol].get("theme")
-        if theme and Decimal(str(pct)).is_finite():
-            groups[theme].append(symbol)
-    if not groups:
+        stock = stocks[symbol]
+        rate = Decimal(str(pct))
+        if not rate.is_finite():
+            continue
+        rates[symbol] = rate
+        tags = investment_themes(stock)
+        if theme := stock.get("theme") or (tags[0] if tags else stock.get("sector")):
+            primary[theme].append(symbol)
+        for tag in tags:
+            detailed[tag].append(symbol)
+        if sector := stock.get("sector"):
+            sectors[sector].append(symbol)
+    if not primary:
         return {"present": False}
-    tiles = []
-    for theme, members in groups.items():
+    articles = defaultdict(set)
+    theme_articles = defaultdict(set)
+    for item in news:
+        for symbol in item.get("symbols") or [item.get("symbol")]:
+            articles[symbol].add(item["title"].casefold())
+        if not item.get("symbols") and not item.get("symbol"):
+            for tag in item.get("themes", []):
+                theme_articles[tag].add(item["title"].casefold())
+
+    def tile(theme, members, *, extended=False, leading=False):
         count = len(members)
-        average = sum(changes[s] for s in members) / count
+        average = sum(rates[s] for s in members) / count
         direction = -1 if average < 0 else 1
-        leader = min(members, key=lambda s: (-direction * changes[s], s))
+        ranked = sorted(members, key=lambda s: (-direction * rates[s], s))
+        leader = ranked[0]
         avg = round(float(average), 2)
-        # Area reflects membership and a capped movement bonus, never a proxy for market cap.
         weight = round(count * (1 + min(abs(avg), 10) / 10), 4)
-        tiles.append({"theme": theme, "avg_change_pct": avg, "weight": weight, "count": count,
-                      "leader_symbol": leader, "leader_name": stocks[leader]["name"]})
+        row = {"theme": theme, "avg_change_pct": avg, "weight": weight, "count": count,
+               "leader_symbol": leader, "leader_name": stocks[leader]["name"]}
+        if extended:
+            up = sum(rates[s] > 0 for s in members)
+            titles = {title for s in members for title in articles.get(s, ())}
+            if leading:
+                titles.update(theme_articles.get(theme, ()))
+            news_count = len(titles)
+            top = [{"symbol": s, "name": stocks[s]["name"], "change_pct": round(float(rates[s]), 2)}
+                   for s in ranked[:4]]
+            row.update(up_count=up, up_ratio_pct=round(100 * up / count, 1), news_count=news_count,
+                       leader_change_pct=top[0]["change_pct"], members=top)
+            if leading:
+                # Directional breadth scales the move. Bound turnover per issuer
+                # (KRW 100bn) and headline bonuses, with no headcount multiplier.
+                breadth = sum(direction * rates[s] > 0 for s in members) / count
+                turnover = sum(min(max(stocks[s].get("turnover") or 0, 0), 10**11) for s in members) / count
+                row["weight"] = round(0.5 + abs(avg) * (0.75 + 0.5 * breadth)
+                                      + turnover / 10**11 + 0.35 * min(news_count, 4), 4)
+        return row
+
+    def by_weight(tiles):
+        return sorted(tiles, key=lambda row: (-row["weight"], row["theme"]))
+
+    tiles = [tile(name, members) for name, members in primary.items()]
     ranked = sorted(tiles, key=lambda row: (-row["avg_change_pct"], row["theme"]))
     return {"present": True, "session": session, "total_count": len(changes),
             "classified_count": sum(row["count"] for row in tiles),
             "strong_themes": [row for row in ranked if row["avg_change_pct"] > 0][:3],
             "weak_themes": [row for row in reversed(ranked) if row["avg_change_pct"] < 0][:2],
-            "theme_map": sorted(tiles, key=lambda row: (-row["weight"], row["theme"]))[:16]}
-
-
-EXPANDABLE_THEMES = {
-    "반도체·HBM", "2차전지·리튬", "방산", "조선", "원전", "전력기기", "로봇·휴머노이드", "바이오·제약",
-    "화장품·뷰티", "엔터·미디어", "게임", "자동차", "우주·항공", "보안·AI소프트웨어", "해운·항공",
-}
+            "theme_map": by_weight(tiles)[:16],
+            "leading_themes": by_weight(tile(k, v, extended=True, leading=True)
+                                        for k, v in detailed.items() if len(v) >= 2)[:16],
+            "sector_map": by_weight(tile(k, v, extended=True) for k, v in sectors.items())[:64]}
 
 
 def expand_related(issues, stocks, pre_market=None):
@@ -149,13 +250,16 @@ def expand_related(issues, stocks, pre_market=None):
         first = existing[0]
         universe = pre_market if pre_market and first["symbol"] in pre_market else stocks
         primary = universe.get(first["symbol"], {})
-        theme, rate = primary.get("theme"), primary.get("change_pct")
-        if theme not in EXPANDABLE_THEMES or not rate or rate != first.get("change_pct"):
+        tags, rate = set(investment_themes(primary)), primary.get("change_pct")
+        if not tags or not rate or rate != first.get("change_pct"):
             continue
+        # An HBM story about a diversified issuer should not import foundry peers.
+        title = issue.get("title", "")
+        tags = {tag for tag in tags if tag in title} or tags
         seen = {row["symbol"] for row in existing}
-        peers = [row for symbol, row in universe.items() if symbol not in seen and row.get("theme") == theme
-                 and (row.get("change_pct") or 0) * rate > 0]
+        peers = [row for symbol, row in universe.items() if symbol not in seen
+                 and (row.get("change_pct") or 0) * rate > 0 and tags.intersection(investment_themes(row))]
         peers.sort(key=lambda row: (-abs(row["change_pct"]), row["symbol"]))
         for peer in peers[:5-len(existing)]:
-            existing.append({k: peer[k] for k in ("symbol", "name", "change_pct", "description", "theme") if k in peer}
-                            | {"relationship": "동반 상승" if rate > 0 else "동반 하락"})
+            existing.append({k: peer[k] for k in ("symbol", "name", "change_pct", "description", "theme", "themes", "sector")
+                             if k in peer} | {"relationship": "동반 상승" if rate > 0 else "동반 하락"})

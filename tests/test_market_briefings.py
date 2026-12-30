@@ -131,7 +131,7 @@ class BriefingBatchTests(unittest.TestCase):
             self.assertEqual(datetime.fromisoformat(result["observed_at"]), stamp)
             expected[phase] = {"summary": result["summary"].strip(), "as_of": stamp.isoformat(),
                                "observed_at": stamp.isoformat()}
-            for key in ("headline", "issues", "checkpoints", "movers", "generator", "highlights",
+            for key in ("headline", "issues", "checkpoints", "movers", "generator", "highlights", "data_status",
                         "distribution", "upper_limits", "news_keywords", "disclosures_news", "schedule", "issue_followup",
                         "us_market", "market_overview", "theme_summary"):
                 expected[phase][key] = result[key]
@@ -146,6 +146,115 @@ class BriefingBatchTests(unittest.TestCase):
         self.assertEqual(response["briefings"], expected)
         self.assertEqual([r["phase"] for r in response["history"]], ["CLOSE", "INTRADAY", "PRE_MARKET"])
         self.assertIn("/market", Handler.routes)
+
+    def test_dual_maps_and_related_roles_round_trip_alongside_legacy_v1(self):
+        at = datetime.fromisoformat("2025-01-03T15:46:00+09:00")
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for n, name in enumerate(("지니언스", "파수", "라온시큐어")):
+                symbol = f"{n:06}"
+                db.execute("INSERT INTO securities VALUES(?,?)",
+                           (symbol, json.dumps({"name": name, "sector": "일반서비스"})))
+                for day, price in (("2025-01-02", 100), ("2025-01-03", 115 - n)):
+                    db.execute("INSERT INTO ohlcv VALUES(?,?,?,?)",
+                               (symbol, day, at.isoformat(), json.dumps({"close": price, "volume": 100})))
+        store = ResearchData(self.research, source_database=self.stock)
+        prior = at - timedelta(days=1)
+        store.put("market_briefing", "ALL", {"contract": "MARKET_BRIEFING_V1", "phase": "CLOSE",
+                  "as_of": prior.isoformat(), "summary": "기존 요약"}, observed_at=prior)
+        result = publish_market_briefing("close", stock_db=self.stock, research_db=self.research, as_of=at, ai_mode="off")
+        before = self.research.read_bytes()
+        with patch("socket.socket.connect", side_effect=AssertionError("network on GET")):
+            response = market_briefings(self.root)
+        self.assertEqual(self.research.read_bytes(), before)
+        for item in (response["briefings"]["CLOSE"], response["history"][0]):
+            self.assertEqual(item["theme_summary"], result["theme_summary"])
+            self.assertEqual(item["data_status"], result["data_status"])
+            self.assertEqual(item["issues"], result["issues"])
+            self.assertEqual(item["theme_summary"]["leading_themes"][0]["theme"], "정보보안")
+            self.assertEqual(item["theme_summary"]["sector_map"][0]["theme"], "일반서비스")
+            self.assertEqual(item["issues"][0]["stocks"][1]["themes"], ["정보보안", "문서 보안", "AI보안"])
+        self.assertEqual(response["history"][1]["summary"], "기존 요약")
+        self.assertNotIn("data_status", response["history"][1])
+        self.assertNotIn("theme_summary", response["history"][1])
+
+    def test_nested_map_status_and_related_stock_fields_are_allowlisted(self):
+        member = dict(symbol="0100A0", name="예시", change_pct=5, private=True)
+        legacy = dict(theme="대표", count=2, weight=2, leader_symbol="0100A0", leader_name="예시", avg_change_pct=2)
+        tile = dict(legacy, theme="정보보안", up_count=1, up_ratio_pct=50, leader_change_pct=5,
+                    news_count=1, members=[member, dict(member, symbol="0100A1", name="동반", change_pct=-1)], private=True)
+        invalid = [dict(tile, **override) for override in (
+            dict(count=1), dict(count=True), dict(up_count=3), dict(up_ratio_pct=51),
+            dict(up_ratio_pct=float("nan")), dict(news_count=-1), dict(news_count=True),
+            dict(members=[member, member]), dict(members=[dict(member, symbol="bad")]),
+            dict(members=[dict(member, change_pct=float("inf"))]), dict(leader_change_pct=6),
+            dict(members=[member, None]), dict(members=[]), dict(weight=-1), dict(theme="\ud800"),
+        )]
+        summary = dict(present=True, session="2025-01-03", classified_count=2, total_count=2, theme_map=[legacy])
+        record = dict(phase="CLOSE", as_of="2025-01-03T15:46:00+09:00",
+                      data_status=dict(news_count=0, schedule_count=0, after_hours="PENDING", private=True),
+                      issues=[dict(title="시황", detail="설명", stocks=[
+                          dict(member, themes=["정보보안", "문서 보안"], sector="일반서비스"),
+                          dict(member, symbol="123456", themes=["태그", {"private": True}], sector="\x00오류")])],
+                      theme_summary=dict(summary, leading_themes=invalid, sector_map=[tile]))
+        item = _details(record)
+        self.assertEqual(item["theme_summary"]["theme_map"], [legacy])
+        self.assertEqual(item["theme_summary"]["leading_themes"], [])
+        self.assertEqual(item["theme_summary"]["sector_map"][0]["members"][1]["symbol"], "0100A1")
+        self.assertEqual(item["data_status"], {"news_count": 0, "schedule_count": 0, "after_hours": "PENDING"})
+        valid, bad = item["issues"][0]["stocks"]
+        self.assertEqual(valid["themes"], ["정보보안", "문서 보안"])
+        self.assertNotIn("themes", bad)
+        self.assertNotIn("sector", bad)
+        self.assertNotIn("private", json.dumps(item, ensure_ascii=False, allow_nan=False))
+        record["data_status"] = dict(news_count=True, schedule_count=33, after_hours="private", distribution_present=1)
+        self.assertNotIn("data_status", _details(record))
+
+    def test_complete_tile_totals_must_agree_with_members_after_rounding(self):
+        members = [dict(symbol="000001", name="대표", change_pct=10),
+                   dict(symbol="000002", name="동반", change_pct=10)]
+        tile = dict(theme="정보보안", count=2, weight=10, up_count=2, up_ratio_pct=100, news_count=0,
+                    leader_symbol="000001", leader_name="대표", leader_change_pct=10, avg_change_pct=10,
+                    members=members)
+        summary = dict(present=True, session="2025-01-03", classified_count=10, total_count=10, theme_map=[tile])
+        for override, valid in ((dict(avg_change_pct=-40, up_count=0, up_ratio_pct=0), False),
+                                (dict(avg_change_pct=-40), False), (dict(up_count=0, up_ratio_pct=0), False),
+                                (dict(avg_change_pct=9.99), True),
+                                (dict(count=5, up_count=2, up_ratio_pct=40, avg_change_pct=-3), True)):
+            with self.subTest(override=override):
+                tiles = [dict(tile, **override)]
+                row = _details(dict(phase="CLOSE", as_of="2025-01-03T15:46:00+09:00",
+                                    theme_summary=dict(summary, leading_themes=tiles, sector_map=tiles)))
+                for key in ("leading_themes", "sector_map"):
+                    self.assertEqual(row["theme_summary"][key], tiles if valid else [])
+
+    def test_status_uses_sanitized_snapshot_distribution_and_phase_visible_rows(self):
+        stamp = "2025-01-03T15:46:00+09:00"
+        target = "2025-01-03T18:00:00+09:00"
+        section = dict(present=True, count=1, universe_count=1, up_count=1, down_count=0, base_session="2025-01-03",
+                       as_of=target, first_quote_at=target, last_quote_at=target)
+        news = dict(kind="NEWS", name="예시", title="소식", published_at=stamp)
+        record = dict(phase="CLOSE", as_of=stamp, after_hours=section,
+                      distribution=dict(present=True, buckets=[]),
+                      schedule=[dict(date="2025-01-03", kind="IPO", label="오늘"),
+                                dict(date="2025-01-06", kind="OPEN", label="개장"),
+                                dict(date="bad", kind="OPEN", label="오류")],
+                      disclosures_news=[news, dict(news, kind="DISCLOSURE"), dict(news, published_at=target)],
+                      data_status=dict(after_hours="OBSERVED", distribution_present=True, schedule_count=3, news_count=0))
+        result = _details(record)
+        self.assertEqual(result["after_hours"], {"present": False})
+        self.assertEqual(result["data_status"], dict(after_hours="PENDING", distribution_present=False,
+                                                     schedule_count=1, news_count=1))
+        record["as_of"] = target
+        record["data_status"]["after_hours"] = "PENDING"
+        self.assertEqual(_details(record)["data_status"]["after_hours"], "OBSERVED")
+        record["after_hours"] = dict(section, last_quote_at=stamp)
+        self.assertEqual(_details(record)["data_status"]["after_hours"], "UNAVAILABLE")
+        record.update(phase="INTRADAY", disclosures_news=[], schedule=record["schedule"][:1])
+        record["data_status"]["news_count"] = 99
+        self.assertEqual(_details(record)["data_status"], dict(distribution_present=False, schedule_count=1, news_count=0))
+        record["disclosures_news"] = [dict(news, title=str(i)) for i in range(5)]
+        # The headlines card is capped at five. A larger verified daily count can be legitimate.
+        self.assertEqual(_details(record)["data_status"]["news_count"], 99)
 
     def test_history_limit_does_not_hide_older_phase(self):
         db = ResearchData(self.research, source_database=self.stock)

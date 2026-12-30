@@ -1,5 +1,4 @@
-﻿import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { act } from 'react'
+﻿import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PollProvider } from '../api/client'
 import { MarketBriefings } from '../components/MarketBriefings'
@@ -287,13 +286,28 @@ it('labels the previous intraday theme map without implying a current observatio
   expect(panel.textContent).not.toContain('12:00 관측')
 })
 
+it('renders an old V1 premarket map with the prior session and no live label', async () => {
+  const pre = { ...latest, phase: 'PRE_MARKET', as_of: '2026-12-27T23:35:00Z',
+    theme_summary: { present: true, session: '2026-12-24', theme_map: themeRows, classified_count: 136, total_count: 150 } }
+  mount(Market, { present: true, history: [pre] })
+  const panel = (await screen.findByText('직전 거래일 테마맵')).closest('section')!
+  expect(panel.textContent).toContain('직전 거래일 · 2026-12-24 일봉 기준')
+  expect(within(panel).getByRole('group', { name: '테마별 평균 등락률' })).toBeTruthy()
+  const tile = within(panel).getByRole('button', { name: /대표기업1 · / })
+  fireEvent.click(tile)
+  expect(tile.getAttribute('aria-pressed')).toBe('true')
+  expect(screen.queryByText('지금 테마맵')).toBeNull()
+  expect(within(panel).queryByRole('group', { name: '지도 선택' })).toBeNull()
+})
+
 it('identifies the previous session independently on the close distribution, map and limits', async () => {
   const session = '2026-12-24'
   mount(Market, { present: true, history: [{ ...latest, theme_summary: { ...themeSummary, session },
     distribution: { present: true, session, up: 2, flat: 0, down: 0, buckets: [{ label: '+5~10%', count: 2 }] },
     upper_limits: { present: true, session, count: 1, leaders: [stock], others: [] } }] })
-  await screen.findByText('오늘 테마맵')
-  for (const label of ['오늘 테마맵', '등락률 분포', '직전 거래일 상한가']) {
+  await screen.findByText('직전 거래일 테마맵')
+  expect(screen.queryByText('오늘 테마맵')).toBeNull()
+  for (const label of ['직전 거래일 테마맵', '등락률 분포', '직전 거래일 상한가']) {
     const panel = screen.getByText(label).closest('section')!
     expect(panel.textContent).toContain(session)
     expect(panel.textContent).toContain('직전 거래일')
@@ -326,4 +340,106 @@ it('switches rankings, phases and older records of the same phase', async () => 
   expect(screen.getByText('설명 4')).toBeTruthy()
   click('전체 최신')
   expect(screen.getByText('AI 브리핑')).toBeTruthy()
+})
+
+const securityLeader = { symbol: '100001', name: '지니언스', change_pct: 15, description: '네트워크 접근제어' }
+const securityPeer = { symbol: '100002', name: '파수AI', change_pct: 9, description: '문서 보안', relationship: '동반 상승' }
+const securityTile = {
+  theme: '정보보안', count: 2, up_count: 2, up_ratio_pct: 100, news_count: 3, avg_change_pct: 12,
+  weight: 15, leader_symbol: securityLeader.symbol, leader_name: securityLeader.name, leader_change_pct: 15,
+  members: [securityLeader, securityPeer],
+}
+const sectorTile = { ...securityTile, theme: '일반서비스', avg_change_pct: 1.25, count: 20, up_count: 9, up_ratio_pct: 45 }
+const securityBriefing = {
+  ...latest, headline: '정보보안 동반 강세', schedule: [], disclosures_news: [], news_keywords: [],
+  data_status: { news_count: 0, schedule_count: 0, after_hours: 'PENDING', distribution_present: true },
+  issues: [{ title: '보안 기업 동향', detail: '두 회사 모두 상승했습니다.', stocks: [securityLeader, securityPeer] }],
+  theme_summary: { ...themeSummary, leading_themes: [securityTile], sector_map: [sectorTile] },
+}
+
+it('places the history before a readable article and aligns issuer roles with signed returns', async () => {
+  mount(Market, { present: true, history: [securityBriefing, old] })
+  const archive = await screen.findByRole('complementary', { name: '브리핑 이력' })
+  const article = screen.getByRole('article', { name: '브리핑 본문' })
+  expect(archive.parentElement).toBe(article.parentElement)
+  expect(archive.nextElementSibling).toBe(article)
+  expect(within(archive).getByRole('button', { name: /정보보안 동반/ }).getAttribute('aria-pressed')).toBe('true')
+  const related = within(article).getByRole('list', { name: '관련주' })
+  const rows = within(related).getAllByRole('listitem')
+  expect(rows).toHaveLength(2)
+  expect(related.querySelector('img, .badge')).toBeNull()
+  expect(rows[0].querySelector('[aria-hidden="true"]')?.textContent).toBe('지')
+  expect(within(rows[0]).getByText('네트워크 접근제어')).toBeTruthy()
+  expect(within(rows[1]).getByText('파수AI')).toBeTruthy()
+  expect(within(rows[1]).getByText('문서 보안')).toBeTruthy()
+  expect(within(rows[1]).getByText('동반 상승')).toBeTruthy()
+  expect(within(rows[1]).getByText('+9%').closest('.market-rate')).toBe(rows[1].lastElementChild)
+  fireEvent.click(within(archive).getByRole('button', { name: /지난 마감/ }))
+  expect(within(article).queryByRole('list', { name: '관련주' })).toBeNull()
+  expect(within(article).getByText(/과거 원문/)).toBeTruthy()
+})
+
+it('defaults to detailed themes and updates breadth, leaders and peers when switching to sectors', async () => {
+  mount(Market, { present: true, history: [securityBriefing, { ...old, theme_summary: themeSummary }] })
+  const leading = await screen.findByRole('button', { name: '주도 테마맵' })
+  const sectors = screen.getByRole('button', { name: '업종맵' })
+  expect(leading.getAttribute('aria-pressed')).toBe('true')
+  const information = () => within(screen.getByRole('status'))
+  expect(information().getByText('정보보안')).toBeTruthy()
+  expect(information().getByText('상승 비율 100% (2종목)')).toBeTruthy()
+  expect(information().getByText('뉴스 3건')).toBeTruthy()
+  expect(information().getByText('지니언스')).toBeTruthy()
+  expect(information().getByText('파수AI')).toBeTruthy()
+  expect(information().getByText('+9%')).toBeTruthy()
+  fireEvent.click(sectors)
+  expect(sectors.getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('group', { name: '업종별 평균 등락률' })).toBeTruthy()
+  expect(information().getByText('일반서비스')).toBeTruthy()
+  expect(information().getByText('상승 비율 45% (9종목)')).toBeTruthy()
+  expect(information().getByText('+1.25%')).toBeTruthy()
+  fireEvent.click(leading)
+  expect(information().getByText('정보보안')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /지난 마감/ }))
+  expect(screen.queryByRole('group', { name: '지도 선택' })).toBeNull()
+  expect(screen.getByRole('button', { name: /분류0 ·/ })).toBeTruthy()
+  expect(information().getByText('대표기업0')).toBeTruthy()
+})
+
+it('keeps an old primary map reachable when only leading themes were added', () => {
+  render(<ThemeMap live={false} data={{ ...themeSummary, leading_themes: [securityTile] }} />)
+  fireEvent.click(screen.getByRole('button', { name: '업종맵' }))
+  expect(within(screen.getByRole('status')).getByText('대표기업0')).toBeTruthy()
+  expect(screen.queryByText(/KRX 업종/)).toBeNull()
+})
+
+it('keeps missing feeds in a collapsed status panel and leaves checkpoints in place of empty schedules', async () => {
+  mount(Market, { present: true, history: [securityBriefing, old] })
+  const toggle = await screen.findByText('데이터 상태')
+  const panel = toggle.closest('details')!
+  expect(panel.open).toBe(false)
+  expect(screen.getByText('환율 확인').closest('details')).toBeNull()
+  expect(screen.queryByText('내일부터 일정')).toBeNull()
+  expect(screen.queryByText(/자료 없음|확인 불가|오늘 새로 나온 뉴스/)).toBeNull()
+  fireEvent.click(toggle)
+  expect(panel.open).toBe(true)
+  for (const label of ['당일 뉴스 0건', '내일부터 일정 0건', '시간외 18:00 관측 전']) {
+    expect(within(panel).getByText(label)).toBeTruthy()
+  }
+  fireEvent.click(screen.getByRole('button', { name: /지난 마감/ }))
+  expect(screen.queryByText('데이터 상태')).toBeNull()
+})
+
+it('starts with a collapsed archive on phones and returns to the selected article', async () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('max-width'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }))
+  mount(Market)
+  const summary = await screen.findByText('최근 브리핑 이력')
+  const archive = summary.closest('details')!
+  expect(archive.open).toBe(false)
+  fireEvent.click(summary)
+  expect(archive.open).toBe(true)
+  fireEvent.click(within(archive).getByRole('button', { name: /지난 마감/ }))
+  expect(archive.open).toBe(false)
+  expect(screen.getByText(/과거 원문/)).toBeTruthy()
 })

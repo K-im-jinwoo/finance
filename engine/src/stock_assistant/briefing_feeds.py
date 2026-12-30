@@ -1,17 +1,21 @@
 """Optional batch-only market feeds. Sanitizers are pure and also guard saved inputs."""
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from html.parser import HTMLParser
 from http.client import HTTPException
 from inspect import signature
 import json
 import logging
 import re
 from time import monotonic, sleep
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.request import Request, build_opener
 
+from .briefing_themes import investment_label
 from .daytrade.contracts import KST, instant
+from .daytrade.service_runtime import NoRedirect
 from .identifiers import is_korean_security_symbol
-from .providers.http import (AuthenticationError, NetworkError, ProviderError, RateLimitError,
+from .providers.http import (AuthenticationError, BinaryResponse, NetworkError, ProviderError, RateLimitError,
                              UpstreamSchemaError, get_json, post_form_json)
 from .providers.krx import KRX_SECURITY_ENDPOINTS
 from .providers.toss import TOSS_BASE_URL, TOSS_SOURCE, normalize_toss_candles, normalize_toss_prices
@@ -482,6 +486,159 @@ def collect_sectors(session, *, fetch=None):
     return sectors
 
 
+class _ThemeLinks(HTMLParser):
+    """Read list anchors and issuer cells only in their respective Naver tables."""
+
+    containers = ("aside", "nav", "div", "section")
+
+    def __init__(self):
+        super().__init__()
+        self.themes, self.symbols = {}, set()
+        self.tables = []
+        self.sidebar = []
+        self.in_row = self.name_cell = False
+        self.anchor = None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        classes = (fields.get("class") or "").split()
+        if tag in self.containers:
+            self.sidebar.append(tag in ("aside", "nav") or fields.get("role") == "complementary"
+                                or bool({"aside", "sidebar"}.intersection([*classes, fields.get("id")]))
+                                or bool(self.sidebar and self.sidebar[-1]))
+        if self.sidebar and self.sidebar[-1]:
+            return
+        if tag == "table":
+            self.tables.append(classes)
+            self.in_row = self.name_cell = False
+            self.anchor = None
+        if not self.tables or not ("type_1" in self.tables[-1] or "type_5" in self.tables[-1]):
+            return
+        if tag == "tr":
+            self.in_row, self.name_cell = True, False
+        if tag == "td":
+            self.name_cell = self.in_row and "name" in classes
+        if tag != "a":
+            return
+        self.anchor = None
+        self.text = []
+        url = urlsplit(fields.get("href") or "")
+        if url.scheme not in ("", "https", "http") or (url.netloc and url.netloc != "finance.naver.com"):
+            return
+        params = parse_qs(url.query, max_num_fields=12)
+        if ("type_1" in self.tables[-1] and url.path == "/sise/sise_group_detail.naver"
+                and params.get("type") == ["theme"]):
+            code = params.get("no", [""])[0]
+            if re.fullmatch("[0-9]{1,6}", code):
+                self.anchor = ("theme", code)
+        if "type_5" in self.tables[-1] and self.name_cell and url.path == "/item/main.naver":
+            symbol = params.get("code", [""])[0]
+            if is_korean_security_symbol(symbol):
+                self.anchor = ("issuer", symbol)
+
+    def handle_endtag(self, tag):
+        if tag in self.containers and self.sidebar:
+            self.sidebar.pop()
+            return
+        if self.sidebar and self.sidebar[-1]:
+            return
+        if tag == "a" and self.anchor:
+            kind, code = self.anchor
+            label = "".join(self.text).strip()
+            if kind == "theme" and (theme := investment_label(label)):
+                self.themes.setdefault(code, theme)
+            elif kind == "issuer" and label:
+                self.symbols.add(code)
+        if tag == "table" and self.tables:
+            self.tables.pop()
+        if tag in ("table", "tr"):
+            self.in_row = False
+        if tag in ("table", "tr", "td"):
+            self.name_cell = False
+        if tag in ("table", "tr", "td", "a"):
+            self.anchor = None
+
+    def handle_data(self, data):
+        if self.anchor and not (self.sidebar and self.sidebar[-1]):
+            self.text.append(data)
+
+
+_THEME_PAGE_LIMIT = 2_000_000
+
+
+def _theme_page(url, *, query, timeout_seconds, deadline):
+    # Bound the response while reading it. This optional HTML source needs
+    # neither the news credentials nor redirects to other pages.
+    request = Request(url + "?" + urlencode(query),
+                      headers={"Accept": "text/html", "User-Agent": "stock-assistant/0.1"})
+    with build_opener(NoRedirect()).open(request, timeout=timeout_seconds) as response:
+        raw = bytearray()
+        read_chunk = getattr(response, "read1", None) or response.read
+        # read1 returns after one underlying read, even for a chunked body.
+        # Shrink the socket timeout to the remaining batch budget when available.
+        while len(raw) <= _THEME_PAGE_LIMIT:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("theme batch deadline")
+            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            if sock is not None:
+                sock.settimeout(min(timeout_seconds, remaining))
+            chunk = read_chunk(min(16_384, _THEME_PAGE_LIMIT + 1 - len(raw)))
+            if not isinstance(chunk, bytes):
+                raise ValueError("invalid theme response")
+            if not chunk:
+                break
+            raw.extend(chunk)
+        return BinaryResponse(response.status, bytes(raw))
+
+
+def collect_themes(*, fetch=None):
+    """Sample Naver's leading themes once per live batch. Never follow page URLs."""
+    deadline = monotonic() + 6
+
+    def page(path, query):
+        try:
+            url = "https://finance.naver.com/sise/" + path
+            timeout = min(2, deadline - monotonic())
+            if timeout <= 0:
+                return None
+            response = (fetch(url, query=query, timeout_seconds=timeout) if fetch else
+                        _theme_page(url, query=query, timeout_seconds=timeout, deadline=deadline))
+            if monotonic() >= deadline:
+                return None
+            raw = getattr(response, "payload", None)
+            if getattr(response, "status", None) != 200 or not isinstance(raw, bytes) or len(raw) > _THEME_PAGE_LIMIT:
+                return None
+            parser = _ThemeLinks()
+            try:
+                html = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                html = raw.decode("cp949", errors="replace")
+            try:
+                parser.feed(html)
+                parser.close()
+            except AssertionError:  # HTMLParser may raise on an unknown marked declaration.
+                return None
+            return parser if monotonic() < deadline else None
+        except (HTTPException, OSError, ProviderError, ValueError, OverflowError, RecursionError):
+            return None
+
+    listing = page("theme.naver", {"page": "1"})
+    result = {}
+    if listing:
+        for code, label in list(listing.themes.items())[:6]:
+            if monotonic() >= deadline:
+                break
+            group = page("sise_group_detail.naver", {"type": "theme", "no": code})
+            if group:
+                for symbol in sorted(group.symbols)[:500]:
+                    tags = result.setdefault(symbol, [])
+                    if label not in tags:
+                        tags.append(label)
+    return result
+
+
 def _payload(raw):
     try:
         return _dict(json.loads(raw))
@@ -697,7 +854,7 @@ class SessionPrices:
             row = stocks[symbol]
             leader = {"symbol": symbol, "name": row["name"], "change_pct": round(float(changes[symbol]), 2)}
             if self.key == "after_hours":
-                leader["reason"] = next((r["title"] for r in news if r["symbol"] == symbol
+                leader["reason"] = next((r["title"] for r in news if symbol in (r.get("symbols") or [r["symbol"]])
                                          and _stamp(r.get("published_at"), self.target, 1)),
                                          "이유가 될 뉴스가 안 보여요")
             else:

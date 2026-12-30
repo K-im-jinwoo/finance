@@ -29,6 +29,11 @@ from stock_assistant.research_data import ResearchData
 NOW = datetime(2025, 1, 3, 8, 35, tzinfo=KST)
 CLOSE = NOW.replace(hour=18, minute=10)
 US_TIME = NOW.replace(hour=6, minute=0)
+EXPECTED_KRX_HEADERS = {
+    "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd?menuId=MDC0201",
+    "Origin": "https://data.krx.co.kr",
+    "User-Agent": "Mozilla/5.0",
+}
 
 
 def chart(code, stamp=US_TIME, **extra):
@@ -64,6 +69,7 @@ class PublicFeedTests(unittest.TestCase):
             form = kwargs.get("form")
             if not form:
                 return kr_fixture(url, **kwargs)
+            self.assertEqual(kwargs.pop("headers"), EXPECTED_KRX_HEADERS)
             key = "output"
             if form["bld"].endswith("03901"):
                 key = "block1"
@@ -220,12 +226,31 @@ class PublicFeedTests(unittest.TestCase):
         self.assertFalse(clean_us_market({"as_of": NOW.isoformat(), "present": True, "indices": [
             {"code": "^DJI", "value": float("nan"), "change_pct": 2}]}, NOW)["present"])
 
-    @patch("stock_assistant.briefing_feeds.post_form_json", side_effect=kr_fixture)
+    def test_krx_mock_delegates_to_legacy_fetch_without_headers(self):
+        for mode in ("side_effect", "wraps"):
+            with self.subTest(mode=mode):
+                fetch = Mock(**{mode: kr_fixture})
+                result = collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02", fetch=fetch)
+                self.assertEqual(fetch.call_count, 6)
+                self.assertEqual(result["investor_flow"]["kospi"]["institution"], -1000)
+                self.assertEqual(result["dual_buys"][0]["symbol"], "000007")
+
+    @patch("stock_assistant.briefing_feeds.post_form_json")
     @patch("stock_assistant.briefing_feeds.get_json", side_effect=kr_fixture)
     def test_read_only_krx_form_and_naver_index_transports(self, naver, krx):
+        def post(url, *, form, headers, timeout_seconds):
+            self.assertEqual(headers, EXPECTED_KRX_HEADERS)
+            if form["bld"].endswith("03901"):
+                self.assertEqual(timeout_seconds, 5)
+                return JsonResponse(200, {"block1": [{"ISU_SRT_CD": "005930", "IDX_IND_NM": "철강"}]})
+            return kr_fixture(url, form=form, timeout_seconds=timeout_seconds)
+
+        krx.side_effect = post
         result = collect_kr_flow(NOW, "PRE_MARKET", "2025-01-02")
         self.assertEqual(naver.call_count, 2)
         self.assertEqual(krx.call_count, 4)
+        self.assertEqual(collect_sectors("2025-01-02"), {"005930": "철강"})
+        self.assertEqual(krx.call_count, 6)
         self.assertEqual(result["investor_flow"]["kospi"]["institution"], -1000)
         self.assertEqual(result["dual_buys"][0]["symbol"], "000007")
         self.assertEqual(parse_investors({"output": [{"INVST_TP_NM": "기관합계", "NETBID_TRDVAL": "10"},
@@ -493,6 +518,63 @@ class FeedStorageTests(unittest.TestCase):
 
 
 class SnapshotContractTests(unittest.TestCase):
+    def collect_batch(self, symbols, rows):
+        prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {
+            symbol: (Decimal(100), None) for symbol in symbols}})
+
+        def fetch(url, *, query, timeout_seconds):
+            if url.endswith("/prices"):
+                self.assertEqual(query["symbols"], ",".join(symbols))
+                return JsonResponse(200, {"result": rows})
+            self.assertTrue(url.endswith("/candles"))
+            return JsonResponse(503, {})
+
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            prices.collect(fetch, [], clock=lambda: NOW, pause=lambda _: None)
+        return prices.changes(), logs.records
+
+    def test_toss_missing_timestamp_is_invalid_and_explicit_null_is_untraded(self):
+        row = {"symbol": "005930", "lastPrice": "102", "currency": "KRW"}
+        for quote, expected in ((row, (1, 0)), (dict(row, timestamp=None), (0, 1))):
+            with self.subTest(quote=quote):
+                changes, records = self.collect_batch(["005930"], [quote])
+                self.assertEqual(changes, {})
+                summary, = [r for r in records if r.reason == "batch_summary"]
+                self.assertEqual((summary.invalid, summary.untraded), expected)
+
+    def test_partial_toss_batch_preserves_traded_rows_and_reports_counts(self):
+        symbols = [str(100001 + i) for i in range(200)]
+        rows = [{"symbol": symbol, "lastPrice": "102", "currency": "KRW",
+                 "timestamp": NOW.replace(minute=30).isoformat()} for symbol in symbols]
+        for i in range(5):
+            rows[i]["timestamp"] = None if i % 2 == 0 else ""
+        for invalid in (0, 1):
+            with self.subTest(invalid=invalid):
+                if invalid:
+                    rows[5]["lastPrice"] = "broken"
+                changes, records = self.collect_batch(symbols, rows)
+                self.assertEqual(changes, {symbol: 2 for symbol in symbols[5 + invalid:]})
+                summary, = [r for r in records if r.stage == "prices"]
+                self.assertEqual((summary.untraded, summary.invalid, summary.accepted),
+                                 (5, invalid, 195 - invalid))
+
+    def test_toss_rejects_duplicate_or_unrequested_symbols_before_skipping_untraded(self):
+        row = {"symbol": "005930", "lastPrice": "102", "currency": "KRW",
+               "timestamp": NOW.replace(minute=30).isoformat()}
+        other = dict(row, symbol="000660")
+        for rows in ([row, other, dict(row, timestamp=None)], [row, dict(other, symbol="999999", timestamp="")]):
+            with self.subTest(rows=rows):
+                changes, records = self.collect_batch(["005930", "000660"], rows)
+                self.assertEqual(changes, {})
+                self.assertIn("symbol_set_mismatch", [r.reason for r in records])
+
+    def test_empty_or_non_list_prices_are_normalization_errors(self):
+        for rows in (None, {}, []):
+            with self.subTest(rows=rows):
+                changes, records = self.collect_batch(["005930"], rows)
+                self.assertEqual(changes, {})
+                self.assertIn("normalize", [r.stage for r in records])
+
     def test_missing_token_window_and_batch_mismatch_are_distinct(self):
         quote = {"symbol": "005930", "lastPrice": "102", "currency": "KRW",
                  "timestamp": NOW.replace(minute=30).isoformat()}

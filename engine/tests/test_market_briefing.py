@@ -14,7 +14,7 @@ import subprocess
 
 from stock_assistant.backtest import SWING_POLICY
 from stock_assistant.market_briefing import (
-    _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
+    _commentary, _live_news, build_market_briefing, normalize_phase, publish_market_briefing,
 )
 from stock_assistant.models import OHLCV
 from stock_assistant.news_cost import NewsApiBudget, NewsCostBlocked
@@ -192,6 +192,69 @@ class MarketBriefingTests(unittest.TestCase):
         self.check_claim("기사에 따르면 예시기업 6% 상승", False, **options)
         self.check_claim("기사에 따르면 예시기업 6% 상승 사실무근", True, **options)
 
+    def test_news_background_uses_actual_rate_but_explicit_quotes_need_article_support(self):
+        options = self.seed_close(article="예시기업 베타 서비스 공개")
+        background = "베타 서비스 공개가 보도된 가운데 예시기업은 "
+        self.check_claim(background + "+4% 상승", True, **options)
+        self.check_claim(background + "+6% 상승", False, **options)
+        for phrase in ("기사에 따르면", "보도에 의하면", "언론에 따르면", "기사에서는", "보도에서는"):
+            self.check_claim(f"{phrase} 예시기업 +4% 상승", False, **options)
+
+    def test_quoted_company_names_do_not_turn_intervening_rates_into_news_quotes(self):
+        options = self.seed_close(article="예시기업 베타 서비스 공개")
+        evidence = build_market_briefing(**options, **self.paths)
+        known = {"005930": {"symbol": "005930", "name": "예시기업", "change_pct": 4},
+                 "000660": {"symbol": "000660", "name": "하이닉스", "change_pct": -1}}
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                text = f"베타 서비스 공개가 보도된 가운데 {quote}예시기업{quote}은 +4%, {quote}하이닉스{quote}는 -1%"
+                result = _commentary(self.response(text), known, evidence)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["summary"], text)
+
+    def test_quoted_actual_rate_cannot_omit_article_denial(self):
+        options = self.seed_close(article="예시기업 4% 상승 사실무근")
+        self.check_claim("기사에는 “예시기업 4% 상승”이라고 적혔다", False, **options)
+
+    def assert_followup_rate_rejected(self, text):
+        evidence = build_market_briefing("intraday", as_of=AS_OF.replace(hour=12), **self.paths)
+        known = {"005930": {"symbol": "005930", "name": "삼성전자", "change_pct": -2.93}}
+        evidence["issue_followup"] = [{"symbol": "005930", "prev_pct": -2.26, "current_pct": -2.93,
+                                       "prev_as_of": AS_OF.replace(minute=30).isoformat()}]
+        failure = {}
+        self.assertIsNone(_commentary(self.response(text), known, evidence, failure=failure))
+        self.assertEqual(failure["reason"], "rate_mismatch")
+
+    def test_later_followup_cannot_reuse_morning_rate_after_arrow(self):
+        self.assert_followup_rate_rejected("삼성전자 장전 -2.26% → 장중 -2.93%, 후속은 아침과 같은 -2.26%")
+
+    def test_evening_time_does_not_match_morning_rate(self):
+        self.assert_followup_rate_rejected("삼성전자 18시 30분 -2.26%")
+
+    def test_followup_rate_requires_matching_symbol_time_and_pre_market_context(self):
+        evidence = build_market_briefing("intraday", as_of=AS_OF.replace(hour=12), **self.paths)
+        known = {"005930": {"symbol": "005930", "name": "삼성전자", "change_pct": -2.93},
+                 "000660": {"symbol": "000660", "name": "하이닉스", "change_pct": -1}}
+        morning = {"symbol": "005930", "prev_pct": -2.26, "current_pct": -2.93,
+                   "prev_as_of": AS_OF.replace(minute=30).isoformat()}
+
+        def check(text, accepted, **overrides):
+            with self.subTest(text=text, overrides=overrides):
+                evidence["issue_followup"] = [{**morning, **overrides}]
+                result = _commentary(self.response(text), known, evidence)
+                self.assertEqual(result is not None, accepted)
+
+        check("삼성전자는 장전 관측 -2.26% → 장중 후속 집계 -2.93%로 낙폭이 확대됐습니다.", True)
+        check("아침 후속 자료에서 삼성전자는 정규장 개장 전인 08:30 KST에 -2.26%, 후속 값은 -2.93%였어요.", True)
+        for label in ("장전", "프리마켓", "08:30", "8시 30분", "개장 전", "아침"):
+            check(f"삼성전자 {label} -2.26%", True)
+        for text in ("삼성전자 -2.26%", "하이닉스 장전 -2.26%", "삼성전자 장전 -2.26% → -2.26%",
+                     "삼성전자 장전 -2.26%, 현재 -2.26%", "삼성전자 장중 -2.26%", "삼성전자 후속 -2.26%"):
+            check(text, False)
+        check("삼성전자 장전 -2.26%", False, prev_as_of=None)
+        check("삼성전자 장전 -2.26%", False, prev_pct="-2.26")
+        check("삼성전자 장전 -2%", True, prev_pct=-2)
+
     def test_uncited_headline_cannot_override_actual_close(self):
         options = self.seed_close(article="예시기업 6% 상승")
         self.check_claim("예시기업 6% 상승", False, **options)
@@ -313,6 +376,58 @@ class MarketBriefingTests(unittest.TestCase):
             result = build_market_briefing("intraday", **{**self.paths, "ai_mode": "hermes",
                                             "as_of": AS_OF, **options})
         return result, prompts
+
+    def test_invalid_issues_are_dropped_whole_without_retrying_valid_commentary(self):
+        self.seed_changes([4])
+        reply = self.response("시장 요약")
+        reply["issues"] = [
+            {"title": "혼합", "detail": "제외 대상", "stocks": [{"symbol": "100001"}, {"symbol": "999999"}]},
+            {"title": "시장", "detail": "관찰", "stocks": [{"symbol": "100001"}]},
+            {"title": "수치 오류", "detail": "100001 +87% 상승"},
+            {"title": "999999", "detail": "미등록"},
+        ]
+        with self.assertLogs("stock_assistant.market_briefing", level="INFO") as logs:
+            result, prompts = self.run_processes([reply])
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["generator"], "HERMES_AI")
+        self.assertEqual([issue["title"] for issue in result["issues"]], ["시장"])
+        self.assertEqual(result["issues"][0]["stocks"][0]["symbol"], "100001")
+        dropped = [r for r in logs.records if "commentary_issue_dropped" in r.getMessage()]
+        self.assertEqual(len(dropped), 3)
+        self.assertCountEqual([r.reason for r in dropped], ["unknown_symbol", "rate_mismatch", "unknown_symbol"])
+
+    def test_summary_rebuilt_only_from_valid_content_when_missing_or_blank(self):
+        self.seed_changes([4])
+        for fields in ({}, {"summary": None}, {"summary": ""}, {"summary": "   "}):
+            with self.subTest(fields=fields):
+                reply = self.response(None)
+                del reply["summary"]
+                reply.update(fields)
+                reply["issues"].insert(0, {"title": "제외 대상", "detail": "999999"})
+                result, prompts = self.run_processes([reply])
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(result["generator"], "HERMES_AI")
+                self.assertTrue(any(s in result["summary"] for s in ("시장 동향", "시장", "관찰")))
+                self.assertNotIn("제외 대상", result["summary"])
+                self.assertNotIn("999999", result["summary"])
+
+    def test_valid_issue_cannot_rescue_invalid_global_fields(self):
+        self.seed_changes([4])
+        for key, value in (("headline", "999999"), ("checkpoints", ["999999"]),
+                           ("highlights", ["시장", "999999", "뉴스"]), ("summary", "100001 +87% 상승")):
+            with self.subTest(key=key):
+                reply = {**self.response("시장 요약"), key: value}
+                result, prompts = self.run_processes([reply] * 2)
+                self.assertEqual(len(prompts), 2)
+                self.assertEqual(result["generator"], "FALLBACK_EVIDENCE")
+
+    def test_prompt_discourages_repeating_card_numbers_and_inventing_news(self):
+        self.seed_changes([4])
+        _, (prompt,) = self.run_processes([self.response("시장 요약")])
+        for term in ("방향", "소수점", "근거 표기", "오늘 새로 나온 뉴스는 안 보여요",
+                     "카드", "등락률", "시각", "거래대금", "반복", "시장 흐름", "관련주", "symbol"):
+            self.assertIn(term, prompt)
+        self.assertRegex(prompt, r"뉴스[^\n]*(?:지어내|만들어|추측|꾸며|추정)")
 
     def test_fractional_seconds_and_decimals_do_not_trigger_symbol_retry(self):
         self.seed_changes([4])

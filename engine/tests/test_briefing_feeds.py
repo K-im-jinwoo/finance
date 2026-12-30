@@ -563,10 +563,11 @@ class SnapshotContractTests(unittest.TestCase):
                "timestamp": NOW.replace(minute=30).isoformat()}
         other = dict(row, symbol="000660")
         for rows in ([row, other, dict(row, timestamp=None)], [row, dict(other, symbol="999999", timestamp="")]):
-            with self.subTest(rows=rows):
-                changes, records = self.collect_batch(["005930", "000660"], rows)
-                self.assertEqual(changes, {})
-                self.assertIn("symbol_set_mismatch", [r.reason for r in records])
+            for symbols in (["005930", "000660"], ["005930", "000660", "035420", "035720"]):
+                with self.subTest(rows=rows, symbols=symbols):
+                    changes, records = self.collect_batch(symbols, rows)
+                    self.assertEqual(changes, {})
+                    self.assertIn("symbol_set_mismatch", [r.reason for r in records])
 
     def test_empty_or_non_list_prices_are_normalization_errors(self):
         for rows in (None, {}, []):
@@ -575,12 +576,64 @@ class SnapshotContractTests(unittest.TestCase):
                 self.assertEqual(changes, {})
                 self.assertIn("normalize", [r.stage for r in records])
 
-    def test_missing_token_window_and_batch_mismatch_are_distinct(self):
+    def test_nonempty_subset_keeps_quote_and_requests_candles_only_for_missing_symbol(self):
         quote = {"symbol": "005930", "lastPrice": "102", "currency": "KRW",
                  "timestamp": NOW.replace(minute=30).isoformat()}
         batch = Mock(side_effect=[JsonResponse(200, {"result": [quote]}), JsonResponse(503, {})])
-        for at, fetch, reason in ((NOW, None, "missing_token"), (CLOSE, Mock(), "outside_window"),
-                                  (NOW, batch, "symbol_set_mismatch")):
+        prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {
+            "005930": (Decimal(100), None), "000660": (Decimal(100), None)}})
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            prices.collect(batch, [], clock=lambda: NOW, pause=lambda _: None)
+        self.assertEqual(prices.changes(), {"005930": 2})
+        summary, = [r for r in logs.records if r.reason == "batch_summary"]
+        self.assertEqual((summary.accepted, summary.missing_from_response), (1, 1))
+        self.assertNotIn("symbol_set_mismatch", [r.reason for r in logs.records])
+        self.assertEqual(batch.call_count, 2)
+        self.assertTrue(batch.call_args.args[0].endswith("/candles"))
+        self.assertEqual(batch.call_args.kwargs["query"]["symbol"], "000660")
+
+    def test_partial_first_batch_keeps_199_quotes_and_pauses_before_next_batch(self):
+        symbols = [str(100001 + i) for i in range(201)]
+        events = []
+
+        def fetch(url, *, query, timeout_seconds):
+            if url.endswith("/candles"):
+                events.append(query["symbol"])
+                return JsonResponse(503, {})
+            requested = query["symbols"].split(",")
+            events.append(len(requested))
+            return JsonResponse(200, {"result": [
+                {"symbol": symbol, "lastPrice": "102", "currency": "KRW",
+                 "timestamp": NOW.replace(minute=30).isoformat()}
+                for symbol in requested if symbol != symbols[0]]})
+
+        prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {
+            symbol: (Decimal(100), None) for symbol in symbols}})
+        with self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+            prices.collect(fetch, [], clock=lambda: NOW, pause=events.append)
+        self.assertEqual(events[:3], [200, 0.45, 1])
+        self.assertEqual(events[-1], symbols[0])
+        self.assertEqual(prices.changes(), {symbol: 2 for symbol in symbols[1:]})
+        first, second = [r for r in logs.records if r.reason == "batch_summary"]
+        self.assertEqual((first.accepted, first.missing_from_response, second.accepted), (199, 1, 1))
+
+    def test_partial_prices_keep_35_second_deadline_for_next_batch_and_candles(self):
+        row = {"symbol": "100001", "lastPrice": "102", "currency": "KRW",
+               "timestamp": NOW.replace(minute=30).isoformat()}
+        for count in (2, 201):
+            prices = SessionPrices("PRE_MARKET", NOW, {"2025-01-02": {
+                str(100001 + i): (Decimal(100), None) for i in range(count)}})
+            fetch = Mock(return_value=JsonResponse(200, {"result": [row]}))
+            with self.subTest(count=count), patch("stock_assistant.briefing_feeds.monotonic") as clock, \
+                    self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:
+                clock.return_value = 0
+                prices.collect(fetch, [], clock=lambda: NOW, pause=lambda _: setattr(clock, "return_value", 35.01))
+                fetch.assert_called_once()
+                self.assertEqual(logs.records[-1].reason, "deadline")
+                self.assertEqual(prices.changes(), {"100001": 2})
+
+    def test_missing_token_and_outside_window_are_distinct(self):
+        for at, fetch, reason in ((NOW, None, "missing_token"), (CLOSE, Mock(), "outside_window")):
             prices = SessionPrices("PRE_MARKET", at, {"2025-01-02": {
                 "005930": (Decimal(100), None), "000660": (Decimal(100), None)}})
             with self.subTest(reason=reason), self.assertLogs("stock_assistant.briefing_feeds", level="INFO") as logs:

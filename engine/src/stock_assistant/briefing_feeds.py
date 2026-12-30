@@ -539,8 +539,8 @@ class SessionPrices:
         if not isinstance(rows, list) or not rows:
             raise UpstreamSchemaError("Toss prices result must be a non-empty array")
         symbols = [_dict(row).get("symbol") for row in rows]
-        if (len(rows) != len(batch) or not all(isinstance(s, str) for s in symbols)
-                or set(symbols) != set(batch)):
+        if (not all(isinstance(s, str) for s in symbols) or len(set(symbols)) != len(rows)
+                or not set(symbols).issubset(batch)):
             self._log("prices", "symbol_set_mismatch", requested=len(batch), returned=len(rows))
             return
         untraded = invalid = 0
@@ -556,7 +556,7 @@ class SessionPrices:
                 continue
             self._add(quote.symbol, quote.last_price, quote.source_timestamp, quote.observed_at)
         self._log("prices", "batch_summary", requested=len(batch), untraded=untraded,
-                  invalid=invalid, accepted=len(self.points) - before)
+                  invalid=invalid, accepted=len(self.points) - before, missing_from_response=len(batch) - len(rows))
 
     def _collect(self, fetch, priority, clock, pause):
         if fetch is None:
@@ -582,7 +582,7 @@ class SessionPrices:
                 return type(exc).__name__
             except (ProviderError, ValueError, ArithmeticError, RecursionError) as exc:
                 self._log("normalize", type(exc).__name__)
-            pause(0.25)
+            pause(0.45)
         missing = [s for s in symbols if s not in self.points]
         for symbol in missing[:12]:
             if monotonic() > deadline:

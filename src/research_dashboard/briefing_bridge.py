@@ -232,6 +232,8 @@ def _themes(section, cutoff):
                 continue
             tiles.setdefault(tile["theme"], tile)
         result[key] = list(tiles.values())
+    if section.get("leading_method") == "ABS_MEAN_V1":
+        result["leading_method"] = "ABS_MEAN_V1"
     for key in ("leading_themes", "sector_map"):
         if isinstance(section.get(key), list):
             result[key] = _map_tiles(section[key], classified, leading=key == "leading_themes")

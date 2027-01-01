@@ -1,7 +1,10 @@
 """Issuer classifications, V1 summaries and observed investment-theme peers."""
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
+from functools import lru_cache
 import re
+import unicodedata
 
 from .briefing_theme_catalog import ALIASES, CATALOG
 from .identifiers import is_korean_security_symbol
@@ -82,6 +85,7 @@ def _theme(text):
 # External labels are normalized to the same vocabulary as the issuer catalog.
 _DETAIL = {tag for _, _, tags in _BY_ISSUER.values() for tag in tags}
 _THEME_ALIASES = {
+    "ITO": "IT 운영", "CDMO(의약품위탁개발생산)": "CDMO", "IP(지식재산권)": "IP",
     "보안주(정보)": "정보보안", "정보보호": "정보보안", "사이버보안": "정보보안",
     "의료AI(의료인공지능)": "의료AI", "바이오인식(생체인식)": "모바일 보안·인증",
     "2차전지(소재/부품)": "2차전지", "2차전지(장비)": "2차전지", "이차전지": "2차전지",
@@ -116,6 +120,31 @@ _BUSINESS_TERMS = {
 
 def investment_label(raw):
     return _NORMALIZED.get(_text(raw).replace(" ", "").casefold(), "")
+
+
+_UNSAFE_MAP_LABEL = re.compile(r"""[\x00-\x1f\x7f\ud800-\udfff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069<>&"'`]""")
+_MAP_NOISE = re.compile(
+    r"정치인|정치테마|인맥|대선|총선|탄핵|관리종목|투자경고|투자위험|정리매매|스팩|품절주|우선주|동전주|지주사|신규상장",
+)
+_SPAC = re.compile(r"(?<![A-Za-z0-9])SPAC(?![A-Za-z0-9])", re.I | re.ASCII)
+
+
+def map_theme_label(raw):
+    """Allow clean feed labels only for map aggregation, never issuer classification."""
+    if verified := investment_label(raw):
+        return verified
+    if not isinstance(raw, str):
+        return ""
+    label = unicodedata.normalize("NFC", raw)
+    if _UNSAFE_MAP_LABEL.search(label):
+        return ""
+    label = " ".join(label.split())
+    compact = label.replace(" ", "")
+    if compact.upper() in {"코스피", "코스닥", "KOSPI", "KOSDAQ"}:
+        return ""
+    if not 2 <= len(label) <= 40 or _MAP_NOISE.search(compact) or _SPAC.search(label):
+        return ""
+    return label
 
 
 def investment_themes(stock):
@@ -170,24 +199,33 @@ def build_theme_dictionary(securities, profiles, sectors=None, *, symbols=(), ex
     return result
 
 
-def summarize_themes(stocks, changes, session, news=()):
+def summarize_themes(stocks, changes, session, news=(), *,
+                     map_memberships: Mapping[str, Sequence[str]] | None = None, turnover_basis=None):
+    map_memberships = map_memberships or {}
+    classified_symbols = set()
+    mapped_by_symbol = {}
     primary, detailed, sectors = defaultdict(list), defaultdict(list), defaultdict(list)
-    rates = {}
+    rates, rounded_rates = {}, {}
     for symbol, pct in changes.items():
         stock = stocks[symbol]
         rate = Decimal(str(pct))
         if not rate.is_finite():
             continue
         rates[symbol] = rate
+        rounded_rates[symbol] = round(float(rate), 2)
         tags = investment_themes(stock)
-        if theme := stock.get("theme") or (tags[0] if tags else stock.get("sector")):
+        mapped = tuple(label for raw in map_memberships.get(symbol, ()) if (label := map_theme_label(raw)))
+        sector = stock.get("sector")
+        theme = stock.get("theme") or (tags[0] if tags else sector)
+        if not theme and mapped:
+            mapped_by_symbol[symbol] = mapped
+        if theme:
             primary[theme].append(symbol)
-        for tag in tags:
+            classified_symbols.add(symbol)
+        for tag in dict.fromkeys((*tags, *mapped)):
             detailed[tag].append(symbol)
-        if sector := stock.get("sector"):
+        if sector:
             sectors[sector].append(symbol)
-    if not primary:
-        return {"present": False}
     articles = defaultdict(set)
     theme_articles = defaultdict(set)
     for item in news:
@@ -208,40 +246,105 @@ def summarize_themes(stocks, changes, session, news=()):
         row = {"theme": theme, "avg_change_pct": avg, "weight": weight, "count": count,
                "leader_symbol": leader, "leader_name": stocks[leader]["name"]}
         if extended:
-            up = sum(rates[s] > 0 for s in members)
+            up = sum(rounded_rates[s] > 0 for s in members)
             titles = {title for s in members for title in articles.get(s, ())}
             if leading:
                 titles.update(theme_articles.get(theme, ()))
             news_count = len(titles)
-            top = [{"symbol": s, "name": stocks[s]["name"], "change_pct": round(float(rates[s]), 2)}
+            top = [{"symbol": s, "name": stocks[s]["name"], "change_pct": rounded_rates[s]}
                    for s in ranked[:4]]
             row.update(up_count=up, up_ratio_pct=round(100 * up / count, 1), news_count=news_count,
                        leader_change_pct=top[0]["change_pct"], members=top)
             if leading:
-                # Directional breadth scales the move. Bound turnover per issuer
-                # (KRW 100bn) and headline bonuses, with no headcount multiplier.
-                breadth = sum(direction * rates[s] > 0 for s in members) / count
-                turnover = sum(min(max(stocks[s].get("turnover") or 0, 0), 10**11) for s in members) / count
-                row["weight"] = round(0.5 + abs(avg) * (0.75 + 0.5 * breadth)
-                                      + turnover / 10**11 + 0.35 * min(news_count, 4), 4)
+                row["weight"] = round(abs(avg), 4)
         return row
+
+    def leading_order(row):
+        avg = row["avg_change_pct"]
+        direction = -1 if avg < 0 else 1
+        members = detailed[row["theme"]]
+        breadth = sum(direction * rounded_rates[s] > 0 for s in members) / len(members)
+        return -abs(avg), -breadth, row["theme"]
 
     def by_weight(tiles):
         return sorted(tiles, key=lambda row: (-row["weight"], row["theme"]))
 
+    # A catalog label always wins over a feed-only alias of the same member set.
+    seen = {frozenset(members) for name, members in detailed.items() if name in _DETAIL}
+    candidates = []
+    for name, members in sorted(detailed.items()):
+        if len(members) < 2:
+            continue
+        if name not in _DETAIL:
+            if len(members) < 3 or turnover_basis != "ACTUAL":
+                continue
+            if sum((stocks[s].get("turnover") or 0) >= 10**9 for s in members) < 2:
+                continue
+            key = frozenset(members)
+            if key in seen:
+                continue
+            seen.add(key)
+        row = tile(name, members, extended=True, leading=True)
+        if row["avg_change_pct"]:
+            candidates.append(row)
+    leading = sorted(candidates, key=leading_order)[:16]
+    accepted = {row["theme"] for row in leading}
+    for symbol, labels in mapped_by_symbol.items():
+        if fallback := next((label for label in labels if label in accepted), None):
+            primary[fallback].append(symbol)
+            classified_symbols.add(symbol)
+    if not primary:
+        return {"present": False}
+
     tiles = [tile(name, members) for name, members in primary.items()]
     ranked = sorted(tiles, key=lambda row: (-row["avg_change_pct"], row["theme"]))
     return {"present": True, "session": session, "total_count": len(changes),
-            "classified_count": sum(row["count"] for row in tiles),
+            "classified_count": len(classified_symbols), "leading_method": "ABS_MEAN_V1",
             "strong_themes": [row for row in ranked if row["avg_change_pct"] > 0][:3],
             "weak_themes": [row for row in reversed(ranked) if row["avg_change_pct"] < 0][:2],
             "theme_map": by_weight(tiles)[:16],
-            "leading_themes": by_weight(tile(k, v, extended=True, leading=True)
-                                        for k, v in detailed.items() if len(v) >= 2)[:16],
+            "leading_themes": leading,
             "sector_map": by_weight(tile(k, v, extended=True) for k, v in sectors.items())[:64]}
 
 
-def expand_related(issues, stocks, pre_market=None):
+@lru_cache(maxsize=512)
+def _theme_pattern(label):
+    patterns = []
+    for term in [label, *(alias for alias, target in _THEME_ALIASES.items() if target == label)]:
+        compact = term.replace(" ", "")
+        if not compact:
+            continue
+        pattern = r"\s*".join(map(re.escape, compact))
+        if re.match("[A-Za-z0-9]", compact[0]):
+            pattern = r"(?<![A-Za-z0-9])" + pattern
+        if re.match("[A-Za-z0-9]", compact[-1]):
+            pattern += r"(?![A-Za-z0-9])"
+        patterns.append(pattern)
+    return re.compile("|".join(patterns) or r"(?!)", re.I | re.ASCII)
+
+
+def mentions_theme(title, label):
+    return bool(_theme_pattern(label).search(title))
+
+
+def related_themes(primary, title, map_only_themes):
+    tags = set(investment_themes(primary))
+    map_spans = {m.span() for label in map_only_themes for m in _theme_pattern(label).finditer(title)}
+    matched = set()
+    for tag in tags:
+        for match in _theme_pattern(tag).finditer(title):
+            start, end = match.span()
+            if any(ms <= start and end <= me and (ms, me) != (start, end) for ms, me in map_spans):
+                continue
+            matched.add(tag)
+            break
+    if matched or map_spans:
+        return matched
+    # Do not reintroduce an embedded acronym (IP in IPTV) through the fallback.
+    return {tag for tag in tags if tag.casefold() not in title.casefold()}
+
+
+def expand_related(issues, stocks, pre_market=None, *, map_only_themes=()):
     """Only same-theme, same-direction peers from the representative's own session."""
     for issue in issues:
         existing = issue["stocks"]
@@ -250,12 +353,10 @@ def expand_related(issues, stocks, pre_market=None):
         first = existing[0]
         universe = pre_market if pre_market and first["symbol"] in pre_market else stocks
         primary = universe.get(first["symbol"], {})
-        tags, rate = set(investment_themes(primary)), primary.get("change_pct")
+        tags = related_themes(primary, issue.get("title", ""), map_only_themes)
+        rate = primary.get("change_pct")
         if not tags or not rate or rate != first.get("change_pct"):
             continue
-        # An HBM story about a diversified issuer should not import foundry peers.
-        title = issue.get("title", "")
-        tags = {tag for tag in tags if tag in title} or tags
         seen = {row["symbol"] for row in existing}
         peers = [row for symbol, row in universe.items() if symbol not in seen
                  and (row.get("change_pct") or 0) * rate > 0 and tags.intersection(investment_themes(row))]

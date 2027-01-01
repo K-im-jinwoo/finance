@@ -1,4 +1,5 @@
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from stock_assistant.briefing_feeds import collect_sectors
 from stock_assistant.briefing_theme_catalog import CATALOG
-from stock_assistant.briefing_themes import EXPANDABLE_THEMES, build_theme_dictionary, expand_related, summarize_themes
+from stock_assistant.briefing_themes import EXPANDABLE_THEMES, build_theme_dictionary, expand_related, investment_label, summarize_themes
 from stock_assistant.daytrade.contracts import KST
 from stock_assistant.market_briefing import build_market_briefing
 from stock_assistant.providers.http import JsonResponse
@@ -21,6 +22,110 @@ AT = datetime(2025, 1, 3, 8, 35, tzinfo=KST)
 
 
 class ThemeTests(unittest.TestCase):
+    def test_index_and_spac_noise_filters_preserve_aerospace_labels(self):
+        from stock_assistant.briefing_themes import map_theme_label
+
+        for label in ("SpaceX", "Aerospace", "SpaceX 공급망"):
+            with self.subTest(label=label):
+                self.assertEqual(map_theme_label(label), label)
+        for label in ("SPAC", "미국 SPAC 관련주", "코스피", "코스닥", "KOSPI", "KOSDAQ"):
+            with self.subTest(label=label):
+                self.assertEqual(map_theme_label(label), "")
+
+    def test_issue_matching_distinguishes_ip_from_iptv_and_resolves_map_aliases(self):
+        stocks = {s: dict(symbol=s, name=s, themes=["IP"], change_pct=2) for s in ("000001", "000002")}
+        for title, label, expands in (
+            ("IPTV 강세", "IPTV", False), ("ITO 강세", "IT 운영", False),
+            ("해저통신망 강세", "해저 통신망", False), ("해저 통신망 강세", "해저통신망", False),
+            ("콘텐츠 IP 강세", "IPTV", True), ("IP(지식재산권) 강세", "IPTV", True),
+            ("콘텐츠IP관련주", "IPTV", True),
+        ):
+            with self.subTest(title=title):
+                issue = dict(title=title, stocks=[stocks["000001"]])
+                expand_related([issue], stocks, map_only_themes={label})
+                self.assertEqual([row["symbol"] for row in issue["stocks"]], list(stocks) if expands else ["000001"])
+
+    def test_spaced_iptv_only_expands_entertainment_peers_for_a_separate_ip_mention(self):
+        securities = {"352820": {"name": "하이브"}, "041510": {"name": "에스엠"}}
+        rows = build_theme_dictionary(securities, {})
+        stocks = {s: dict(rows[s], symbol=s, name=security["name"], change_pct=2)
+                  for s, security in securities.items()}
+        for stock in stocks.values():
+            self.assertIn("IP", stock["themes"])
+        for title, expected in (("IP TV 강세", ["하이브"]),
+                                ("IP TV와 콘텐츠 IP 강세", ["하이브", "에스엠"])):
+            with self.subTest(title=title):
+                issue = dict(title=title, stocks=[stocks["352820"]])
+                expand_related([issue], stocks, map_only_themes={"IPTV"})
+                self.assertEqual([row["name"] for row in issue["stocks"]], expected)
+
+    def test_verified_catalog_members_and_feed_aliases(self):
+        groups = {
+            "CRO": ("바이오톡스텍", "씨엔알리서치"),
+            "암 진단": ("루닛", "코어라인소프트", "노을"),
+            "IT 운영": ("이니텍", "티사이언티픽"),
+            "세포치료제": ("이엔셀", "차바이오텍", "HLB이노베이션"),
+            "IP": ("하이브", "에스엠", "JYP Ent.", "블리츠웨이엔터테인먼트"),
+            "클라우드": ("모니터랩", "엠로"),
+            "디스플레이 소재": ("미래나노텍",),
+            "건강기능식품 원료": ("케어젠",),
+            "CDMO": ("이엔셀",),
+        }
+        catalog = {name: tags for group in CATALOG.values() for name, _, tags in group}
+        self.assertNotIn("파라택시스이더리움", catalog)
+        for tag, names in groups.items():
+            for name in names:
+                with self.subTest(tag=tag, name=name):
+                    self.assertIn(tag, catalog[name])
+        for raw, label in (("ITO", "IT 운영"), ("CDMO(의약품위탁개발생산)", "CDMO"), ("IP(지식재산권)", "IP")):
+            self.assertEqual(investment_label(raw), label)
+
+    def test_map_memberships_deduplicate_without_changing_business_peers(self):
+        stocks = {s: dict(name=s, symbol=s, theme="보안·AI소프트웨어", themes=["정보보안"],
+                          description="보안", change_pct=3) for s in ("000001", "000002")}
+        stocks["000003"] = dict(name="외부", symbol="000003", change_pct=3)
+        stocks["000004"] = dict(name="미분류", symbol="000004", change_pct=3)
+        original = deepcopy(stocks)
+        memberships = {"000001": ["정보보안", "HBM", "HBM"], "000003": ["HBM"]}
+        result = summarize_themes(stocks, dict.fromkeys(stocks, 3), "2025-01-03", map_memberships=memberships)
+        self.assertEqual(result["classified_count"], 3)
+        self.assertEqual({t["theme"]: t["count"] for t in result["leading_themes"]}, {"정보보안": 2, "HBM": 2})
+        self.assertEqual(stocks, original)
+        for title, expected in (("HBM 강세", ["000001"]), ("HBM 및 정보보안 강세", ["000001", "000002"])):
+            issue = dict(title=title, stocks=[stocks["000001"]])
+            expand_related([issue], stocks, map_only_themes={"HBM"})
+            self.assertEqual([r["symbol"] for r in issue["stocks"]], expected)
+
+    def test_external_only_map_counts_public_positive_rates(self):
+        stocks = {"000001": {"name": "가"}, "000002": {"name": "나"}}
+        result = summarize_themes(stocks, {"000001": Decimal("0.004"), "000002": Decimal("2.008")},
+                                  "2025-01-03", map_memberships=dict.fromkeys(stocks, ["HBM", "정보보안"]))
+        self.assertEqual(result["classified_count"], 2)
+        self.assertEqual([(t["theme"], t["count"]) for t in result["theme_map"]], [("HBM", 2)])
+        self.assertEqual(len(result["leading_themes"]), 2)
+        for tile in result["leading_themes"]:
+            self.assertEqual([m["change_pct"] for m in tile["members"]], [2.01, 0])
+            self.assertEqual((tile["up_count"], tile["up_ratio_pct"], tile["avg_change_pct"]), (1, 50, 1.01))
+
+    def test_absolute_mean_breaks_ties_by_directional_breadth_then_name(self):
+        stocks, changes, news = {}, {}, []
+        for tag, pair in (("HBM", (11, -1)), ("정보보안", (-6, -4)), ("CDMO", (5, 5)),
+                          ("클라우드", (4, 5)), ("의료AI", (2, -2)), ("파운드리", (20,))):
+            for rate in pair:
+                symbol = f"{len(stocks):06}"
+                stocks[symbol] = dict(name=symbol, themes=[tag], turnover=0)
+                changes[symbol] = rate
+                if tag == "클라우드":
+                    stocks[symbol]["turnover"] = 10**12
+                    news.append(dict(title=symbol, symbol=symbol))
+        result = summarize_themes(stocks, changes, "2025-01-03", news)
+        self.assertEqual(result["leading_method"], "ABS_MEAN_V1")
+        tiles = result["leading_themes"]
+        self.assertEqual([t["theme"] for t in tiles], ["CDMO", "정보보안", "HBM", "클라우드"])
+        self.assertEqual(tiles[-1]["news_count"], 2)
+        for tile in tiles:
+            self.assertEqual(tile["weight"], abs(tile["avg_change_pct"]))
+
     def test_issuer_roles_are_distinct_from_exchange_sectors_and_news_labels(self):
         examples = {
             "삼성전자": (["HBM", "온디바이스AI", "파운드리"], "메모리"),

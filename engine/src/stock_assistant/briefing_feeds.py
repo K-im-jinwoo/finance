@@ -11,7 +11,7 @@ from time import monotonic, sleep
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from .briefing_themes import investment_label
+from .briefing_themes import investment_label, map_theme_label
 from .daytrade.contracts import KST, instant
 from .daytrade.service_runtime import NoRedirect
 from .identifiers import is_korean_security_symbol
@@ -489,10 +489,11 @@ def collect_sectors(session, *, fetch=None):
 class _ThemeLinks(HTMLParser):
     """Read list anchors and issuer cells only in their respective Naver tables."""
 
-    containers = ("aside", "nav", "div", "section")
+    containers = ("aside", "nav", "div", "section", "table")
 
-    def __init__(self):
+    def __init__(self, allow_map_labels=False):
         super().__init__()
+        self.normalize_label = map_theme_label if allow_map_labels else investment_label
         self.themes, self.symbols = {}, set()
         self.tables = []
         self.sidebar = []
@@ -504,7 +505,9 @@ class _ThemeLinks(HTMLParser):
         fields = dict(attrs)
         classes = (fields.get("class") or "").split()
         if tag in self.containers:
-            self.sidebar.append(tag in ("aside", "nav") or fields.get("role") == "complementary"
+            sidebar_table = tag == "table" and any(
+                re.search("aside|sidebar", value, re.I) for value in [*classes, fields.get("id") or ""])
+            self.sidebar.append(sidebar_table or tag in ("aside", "nav") or fields.get("role") == "complementary"
                                 or bool({"aside", "sidebar"}.intersection([*classes, fields.get("id")]))
                                 or bool(self.sidebar and self.sidebar[-1]))
         if self.sidebar and self.sidebar[-1]:
@@ -539,16 +542,17 @@ class _ThemeLinks(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag in self.containers and self.sidebar:
-            self.sidebar.pop()
-            return
+            hidden = self.sidebar.pop()
+            if hidden or tag != "table":
+                return
         if self.sidebar and self.sidebar[-1]:
             return
         if tag == "a" and self.anchor:
             kind, code = self.anchor
-            label = "".join(self.text).strip()
-            if kind == "theme" and (theme := investment_label(label)):
+            label = "".join(self.text)
+            if kind == "theme" and (theme := self.normalize_label(label)):
                 self.themes.setdefault(code, theme)
-            elif kind == "issuer" and label:
+            elif kind == "issuer" and label.strip():
                 self.symbols.add(code)
         if tag == "table" and self.tables:
             self.tables.pop()
@@ -593,9 +597,10 @@ def _theme_page(url, *, query, timeout_seconds, deadline):
         return BinaryResponse(response.status, bytes(raw))
 
 
-def collect_themes(*, fetch=None):
-    """Sample Naver's leading themes once per live batch. Never follow page URLs."""
-    deadline = monotonic() + 6
+def collect_themes(*, fetch=None, snapshot=False, existing_groups=None, now=None,
+                   max_pages=3, max_details=12, timeout_budget=10.0, ttl_hours=24):
+    """Sample verified labels or refresh a bounded map snapshot. Never follow page URLs."""
+    deadline = monotonic() + (timeout_budget if snapshot else 6)
 
     def page(path, query):
         try:
@@ -610,7 +615,7 @@ def collect_themes(*, fetch=None):
             raw = getattr(response, "payload", None)
             if getattr(response, "status", None) != 200 or not isinstance(raw, bytes) or len(raw) > _THEME_PAGE_LIMIT:
                 return None
-            parser = _ThemeLinks()
+            parser = _ThemeLinks(allow_map_labels=snapshot)
             try:
                 html = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -623,6 +628,35 @@ def collect_themes(*, fetch=None):
             return parser if monotonic() < deadline else None
         except (HTTPException, OSError, ProviderError, ValueError, OverflowError, RecursionError):
             return None
+
+    if snapshot:
+        now = instant(now) if now is not None else datetime.now(timezone.utc)
+        groups = {row["source_id"]: row for row in existing_groups or ()}
+        labels = {}
+        for number in range(1, max_pages + 1):
+            listing = page("theme.naver", {"page": str(number)})
+            if not listing or not listing.themes:
+                break
+            for code, label in listing.themes.items():
+                labels.setdefault(code, label)
+
+        expired = now - timedelta(hours=ttl_hours)
+        pending = [code for code in labels if code not in groups]
+        pending.extend(code for code in labels if code in groups and instant(groups[code]["observed_at"]) < expired)
+        changed = False
+        for code in pending[:max(0, max_details)]:
+            if monotonic() >= deadline:
+                break
+            detail = page("sise_group_detail.naver", {"type": "theme", "no": code})
+            if not detail or not detail.symbols:
+                continue
+            symbols = sorted(detail.symbols)[:500]
+            # Persist a successful observation even when membership is unchanged.
+            changed = True
+            groups[code] = {"source_id": code, "label": labels[code], "symbols": symbols,
+                            "observed_at": now.isoformat()}
+        return {"schema_version": 1, "source": "NAVER_THEME", "observed_at": now.isoformat(),
+                "groups": list(groups.values()), "changed": changed}
 
     listing = page("theme.naver", {"page": "1"})
     result = {}

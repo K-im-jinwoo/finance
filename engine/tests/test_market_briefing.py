@@ -13,6 +13,7 @@ from urllib.response import addinfourl
 import subprocess
 
 from stock_assistant.backtest import SWING_POLICY
+from stock_assistant.briefing_themes import expand_related, summarize_themes
 from stock_assistant.market_briefing import (
     _commentary, _keywords, _live_news, _mentioned_symbols, _merge_news, build_market_briefing, normalize_phase,
     publish_market_briefing,
@@ -190,7 +191,7 @@ class MarketBriefingTests(unittest.TestCase):
         self.assertEqual([[s["name"] for s in issue["stocks"]] for issue in result["issues"]],
                          [["강원에너지"]] * 4 + [["지니언스", "파수AI", "라온시큐어"]])
 
-        def add_unrelated(issues, universe, *args):
+        def add_unrelated(issues, universe, *args, map_only_themes=()):
             issues[0]["stocks"].append(universe["100003"])
 
         with patch("stock_assistant.market_briefing._hermes", return_value=reply), \
@@ -445,6 +446,23 @@ class MarketBriefingTests(unittest.TestCase):
                 ])
                 result = _commentary(reply, {}, evidence)
                 self.assertEqual(result["issues"], [dict(i, stocks=[]) for i in reply["issues"][1:]])
+
+    def test_index_and_stock_rates_override_unmarked_map_labels_only(self):
+        evidence = self.commentary_evidence()
+        known = {"005930": dict(symbol="005930", name="삼성전자", change_pct=2)}
+        labels = ("코스피", "삼성전자")
+        evidence["theme_summary"]["leading_themes"] = [
+            dict(theme=label, avg_change_pct=-7, count=3, up_count=0, up_ratio_pct=0) for label in labels]
+        evidence["theme_summary"]["sector_map"] = [
+            dict(theme=label, avg_change_pct=5, count=4, up_count=4, up_ratio_pct=100) for label in labels]
+        for label, rate in zip(labels, ("+1.2%", "+2%")):
+            self.assert_claims(evidence, [
+                f"{label} {rate}", f"{label} 테마 평균 -7%", f"{label} 업종 평균 +5%",
+                f"KRX {label} +5%", f"{label} 섹터 평균 +5%",
+            ], [
+                f"{label} -7%", f"{label} +5%", f"{label} 테마 평균 {rate}",
+                f"{label} 업종 평균 {rate}", f"{label} 섹터 평균 -7%",
+            ], known)
 
     def test_same_named_sector_and_investment_theme_use_distinct_rates_counts_and_ratios(self):
         evidence = self.commentary_evidence()
@@ -1451,6 +1469,174 @@ class MarketBriefingTests(unittest.TestCase):
         shared = next(r for r in result["sources"]["news"] if "동반 강세" in r["title"])
         self.assertEqual(shared["symbols"], ["200003", "200001"])
         self.assertEqual(articles["공급망 관련주 강세"][0], "")
+
+    def test_leading_theme_overrides_same_named_primary_in_commentary(self):
+        evidence = self.commentary_evidence()
+        evidence["theme_summary"]["theme_map"] = [dict(theme="정보보안", avg_change_pct=3, count=2)]
+        self.assert_claims(evidence, ["정보보안 테마 평균 -12%, 상승 비중 25%"], ["정보보안 테마 평균 +3%"])
+
+    @patch("stock_assistant.market_briefing._live_news", return_value=[])
+    @patch("stock_assistant.market_briefing._hermes")
+    def test_live_map_feed_ranks_for_search_but_does_not_link_business_peers(self, hermes, search):
+        rows = self.seed_market(3)
+        with closing(sqlite3.connect(self.stock)) as db, db:
+            for row, name in zip(rows.values(), ("지니언스", "파수AI", "바이넥스")):
+                row["name"] = name
+                db.execute("UPDATE securities SET payload_json=json_set(payload_json, '$.name', ?) WHERE symbol=?",
+                           (name, row["symbol"]))
+        self.themes.return_value = {"100001": ["HBM"], "100003": ["HBM"]}
+        hermes.return_value = dict(self.response("시장 흐름"), issues=[
+            dict(title="HBM 강세", detail="시장 흐름", stocks=[dict(symbol="100001"), dict(symbol="100002")])])
+        self.paths["ai_mode"] = "hermes"
+        live, _ = self.market_run("CLOSE", rows, [], news=True)
+        self.themes.assert_called_once()
+        search.assert_called_once()
+        self.assertEqual(search.call_args.kwargs["dictionary"]["100001"]["themes"], ["정보보안", "네트워크 보안"])
+        for tiles in (search.call_args.kwargs["leading_themes"], live["theme_summary"]["leading_themes"]):
+            tile = next(row for row in tiles if row["theme"] == "HBM")
+            self.assertEqual({m["symbol"] for m in tile["members"]}, {"100001", "100003"})
+        self.assertEqual(live["generator"], "HERMES_AI")
+        self.assertEqual([s["symbol"] for s in live["issues"][0]["stocks"]], ["100001"])
+
+    def test_map_only_title_keeps_direct_article_support(self):
+        from stock_assistant.market_briefing import _related_symbols
+
+        known = {s: dict(name=name, themes=["정보보안"]) for s, name in
+                 (("100001", "지니언스"), ("100002", "파수AI"), ("100003", "라온시큐어"))}
+        evidence = self.commentary_evidence()
+        issue = dict(title="HBM 강세", detail="시장 흐름")
+        evidence["sources"]["news"] = [dict(title=issue["title"], published_at=AS_OF.isoformat(),
+                                            symbols=["100001", "100002"])]
+        self.assertEqual(_related_symbols(list(known), issue, known, evidence, map_only_themes={"HBM"}),
+                         ["100001", "100002"])
+
+    @staticmethod
+    def membership_snapshot(at, label="HBM"):
+        group = dict(source_id="17", label=label, symbols=["100001", "100002"], observed_at=at.isoformat())
+        return dict(schema_version=1, source="NAVER_THEME", observed_at=at.isoformat(), groups=[group])
+
+    def test_publish_only_persists_changed_memberships_and_reuses_cache_on_outage(self):
+        rows = self.seed_market(3)
+        for symbol in ("100001", "100002"):
+            rows[symbol]["turnover"] = 10**9
+        stamp = AS_OF.replace(hour=18, minute=5)
+        feed = dict(present=True, session=stamp.date().isoformat(), rows=rows, source="KRX_EOD", untraded_rows={})
+        snapshot = self.membership_snapshot(stamp.astimezone(timezone.utc), "해저 통신망")
+        snapshot["groups"][0]["symbols"].append("100003")
+        self.themes.side_effect = [dict(snapshot, changed=True),
+                                   dict(snapshot, observed_at=(stamp + timedelta(minutes=1)).isoformat(), changed=False),
+                                   dict(snapshot, groups=[], changed=False)]
+        with patch("stock_assistant.market_briefing.datetime", wraps=datetime) as clock, \
+                patch("stock_assistant.market_briefing.collect_krx_market_prices", return_value=feed), \
+                patch("stock_assistant.market_briefing.collect_kr_flow", return_value={}), \
+                patch("stock_assistant.market_briefing.collect_sectors", return_value={}), \
+                patch("stock_assistant.market_briefing.SessionPrices.collect"), \
+                patch("socket.socket.connect", side_effect=AssertionError("network")):
+            for minute in range(3):
+                clock.now.return_value = stamp + timedelta(minutes=minute)
+                result = publish_market_briefing("close", live_feeds="auto", **self.paths)
+                self.assertTrue(self.themes.call_args.kwargs["snapshot"])
+                self.assertEqual(self.themes.call_args.kwargs["now"], clock.now.return_value)
+                self.assertEqual(self.themes.call_args.kwargs["existing_groups"], snapshot["groups"] if minute else [])
+                tile, = result["theme_summary"]["leading_themes"]
+                self.assertEqual((tile["theme"], tile["count"], tile["avg_change_pct"]), ("해저 통신망", 3, 11.33))
+                with closing(sqlite3.connect(self.research)) as db:
+                    saved = db.execute("SELECT symbol, payload_json FROM research_inputs "
+                                       "WHERE kind='briefing_theme_memberships'").fetchall()
+                self.assertEqual([(key, json.loads(raw)) for key, raw in saved], [("KR", snapshot)])
+
+    def test_historical_memberships_exclude_future_expired_and_invalid_observations(self):
+        self.seed_changes([2, 6])
+        past = AS_OF - timedelta(hours=2)
+        snapshot = self.membership_snapshot(past)
+        group = snapshot["groups"][0]
+        snapshot["groups"].extend([
+            dict(group, source_id="18", label="CDMO", observed_at=(AS_OF - timedelta(days=7, seconds=1)).isoformat()),
+            dict(group, source_id="19", label="정보보안", observed_at=(AS_OF + timedelta(seconds=1)).isoformat()),
+            dict(group, source_id="1234567", label="의료AI"),
+            dict(group, source_id="20", label="게임", symbols=["100001", "bad"]),
+        ])
+        self.data.put("briefing_theme_memberships", "KR", snapshot, observed_at=past)
+        for delta, key, override in ((-60, "KR", {"schema_version": 2}), (-50, "KR", {"source": "OTHER"}),
+                                     (-40, "US", {}), (1, "KR", {})):
+            at = AS_OF + timedelta(minutes=delta)
+            self.data.put("briefing_theme_memberships", key, dict(self.membership_snapshot(at, "원전"), **override),
+                          observed_at=at)
+        with patch("socket.socket.connect", side_effect=AssertionError("network during replay")), \
+                patch("stock_assistant.market_briefing.collect_sectors") as sectors, \
+                patch("stock_assistant.market_briefing._live_news") as news:
+            for mode in ("auto", "off"):
+                result = build_market_briefing("pre-market", as_of=AS_OF, live_feeds=mode,
+                                               fetch_live_news=True, **self.paths)
+                tile, = result["theme_summary"]["leading_themes"]
+                self.assertEqual((tile["theme"], tile["avg_change_pct"]), ("HBM", 4))
+            self.themes.assert_not_called()
+            sectors.assert_not_called()
+            news.assert_not_called()
+
+    def test_live_timeout_reuses_members_at_seven_days_with_current_prices(self):
+        rows = self.seed_market()
+        at = AS_OF.replace(hour=12, minute=5) - timedelta(days=7)
+        self.data.put("briefing_theme_memberships", "KR", self.membership_snapshot(at), observed_at=at)
+        self.themes.side_effect = TimeoutError()
+        result, _ = self.market_run("INTRADAY", rows, [])
+        tile, = result["theme_summary"]["leading_themes"]
+        self.assertEqual((tile["theme"], tile["avg_change_pct"]), ("HBM", 2))
+
+    def test_live_outage_discards_snapshot_older_than_seven_days(self):
+        rows = self.seed_market()
+        at = AS_OF.replace(hour=12, minute=5) - timedelta(days=7, seconds=1)
+        self.data.put("briefing_theme_memberships", "KR", self.membership_snapshot(at), observed_at=at)
+        self.themes.side_effect = TimeoutError()
+        result, _ = self.market_run("INTRADAY", rows, [])
+        self.assertEqual(self.themes.call_args.kwargs["existing_groups"], [])
+        self.assertEqual(result["theme_summary"]["leading_themes"], [])
+
+    def test_map_only_liquidity_gate_preserves_verified_and_all_member_average(self):
+        rates = {"100001": 3, "100002": 6, "100003": -3}
+        stocks = {s: dict(name=s, turnover=None) for s in rates}
+        stocks["100001"]["turnover"] = 10**9
+        memberships = {s: ["해저 통신망", "해저  통신망", "해저 중계망"] for s in stocks}
+        for s in ("100001", "100002"):
+            memberships[s].extend(["HBM", "해저 광케이블"])
+        for basis, amount, accepted in (("ACTUAL", 10**9, True), ("ACTUAL", 10**9 - 1, False),
+                                        ("ACTUAL", None, False), ("ESTIMATED", 10**10, False), (None, 10**10, False)):
+            with self.subTest(basis=basis, amount=amount):
+                stocks["100002"]["turnover"] = amount
+                summary = summarize_themes(stocks, rates, "2025-01-03", map_memberships=memberships,
+                                           turnover_basis=basis)
+                tiles = summary["leading_themes"]
+                self.assertEqual(summary["classified_count"], 3 if accepted else 2)
+                self.assertEqual([t["theme"] for t in tiles], ["HBM", "해저 중계망"] if accepted else ["HBM"])
+                if accepted:
+                    self.assertEqual((tiles[1]["count"], tiles[1]["avg_change_pct"]), (3, 2))
+        self.assertTrue(all(set(row) == {"name", "turnover"} for row in stocks.values()))
+
+    def test_verified_theme_wins_identical_external_set_and_two_external_members_are_insufficient(self):
+        stocks = {s: dict(name=s, turnover=10**9) for s in ("100001", "100002", "100003")}
+        memberships = {s: ["해저 통신망", "정보보안"] for s in stocks}
+        memberships["100001"].append("해저 광케이블")
+        memberships["100002"].append("해저 광케이블")
+        result = summarize_themes(stocks, dict.fromkeys(stocks, 5), "2025-01-03",
+                                  map_memberships=memberships, turnover_basis="ACTUAL")
+        self.assertEqual([t["theme"] for t in result["leading_themes"]], ["정보보안"])
+
+    def test_unverified_map_label_neither_expands_peers_nor_uses_news_budget(self):
+        label = "해저 통신망"
+        stocks = {s: dict(symbol=s, name=s, themes=["정보보안"], change_pct=2) for s in ("100001", "100002")}
+        issue = dict(title=label + " 강세", stocks=[stocks["100001"]])
+        expand_related([issue], stocks, map_only_themes={label})
+        self.assertEqual(issue["stocks"], [stocks["100001"]])
+        with patch("stock_assistant.market_briefing.NewsApiBudget") as budget, \
+                patch("stock_assistant.research_cli._credential", return_value="fixture"), \
+                patch("stock_assistant.market_briefing.NaverNewsClient") as provider:
+            budget.return_value.path.samefile.return_value = False
+            client = provider.return_value
+            client.archive_page.return_value = NewsPage((), 0, 1, 1, AS_OF)
+            _live_news([], (self.stock, self.research), leading_themes=[dict(theme=label), dict(theme="HBM")])
+        queries = [c.kwargs["query"] for c in client.archive_page.call_args_list]
+        self.assertIn("HBM", queries)
+        self.assertNotIn(label, queries)
 
     def test_auto_theme_feed_is_live_only_and_supplements_uncatalogued_issuers(self):
         rows = self.seed_market()

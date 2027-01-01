@@ -13,6 +13,7 @@ from unittest.mock import patch
 from research_dashboard.server import Handler
 from research_dashboard.briefing_bridge import _details, market_briefings
 from research_dashboard.phase_b_db import research_database_path, stock_database_path
+from stock_assistant.briefing_themes import summarize_themes
 from stock_assistant.market_briefing import publish_market_briefing
 from stock_assistant.repository import StockRepository
 from stock_assistant.research_data import ResearchData
@@ -147,6 +148,37 @@ class BriefingBatchTests(unittest.TestCase):
         self.assertEqual([r["phase"] for r in response["history"]], ["CLOSE", "INTRADAY", "PRE_MARKET"])
         self.assertIn("/market", Handler.routes)
 
+    def test_get_returns_published_external_tiles_without_refreshing_memberships_or_writing(self):
+        at = datetime.fromisoformat("2025-01-03T15:46:00+09:00")
+        label = "해저 통신망"
+        rates = {"100001": 5, "100002": 7, "100003": -3}
+        stocks = {s: dict(name=f"기업{i}", turnover=10**9 if i < 2 else None) for i, s in enumerate(rates)}
+        group = dict(source_id="23", label=label, symbols=list(stocks), observed_at=at.isoformat())
+        snapshot = dict(schema_version=1, source="NAVER_THEME", groups=[group], observed_at=at.isoformat())
+        summary = summarize_themes(stocks, rates, "2025-01-03", map_memberships=dict.fromkeys(stocks, [label]),
+                                   turnover_basis="ACTUAL")
+        record = dict(contract="MARKET_BRIEFING_V1", phase="CLOSE", as_of=at.isoformat(),
+                      summary="마감 요약", theme_summary=summary)
+        store = ResearchData(self.research, source_database=self.stock)
+        store.put_many([("briefing_theme_memberships", "KR", snapshot), ("market_briefing", "ALL", record)],
+                       observed_at=at)
+        before = self.research.read_bytes()
+        with patch("socket.socket.connect", side_effect=AssertionError("network on GET")) as network, \
+                patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+            response = market_briefings(self.root)
+        network.assert_not_called()
+        self.assertTrue(connect.called)
+        for call in connect.call_args_list:
+            self.assertIn("mode=ro", call.args[0])
+            self.assertTrue(call.kwargs["uri"])
+        self.assertEqual(self.research.read_bytes(), before)
+        self.assertEqual(len(response["history"]), 1)
+        for item in (response["briefings"]["CLOSE"], response["history"][0]):
+            self.assertEqual(item["theme_summary"], summary)
+            tile, = item["theme_summary"]["leading_themes"]
+            self.assertEqual((tile["theme"], tile["count"], tile["avg_change_pct"]), (label, 3, 3))
+            self.assertNotIn("source_id", json.dumps(item))
+
     def test_dual_maps_and_related_roles_round_trip_alongside_legacy_v1(self):
         at = datetime.fromisoformat("2025-01-03T15:46:00+09:00")
         with closing(sqlite3.connect(self.stock)) as db, db:
@@ -208,6 +240,28 @@ class BriefingBatchTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(item, ensure_ascii=False, allow_nan=False))
         record["data_status"] = dict(news_count=True, schedule_count=33, after_hours="private", distribution_present=1)
         self.assertNotIn("data_status", _details(record))
+
+    def test_only_known_leading_method_survives_v1_bridge(self):
+        tile = dict(theme="철강", count=2, weight=3, leader_symbol="000001", leader_name="대표", avg_change_pct=5)
+        summary = dict(present=True, session="2025-01-03", classified_count=2, total_count=2, theme_map=[tile],
+                       strong_themes=[tile], weak_themes=[])
+        for method in ("ABS_MEAN_V1", "ABS_MEAN_V2", True, ["ABS_MEAN_V1"], {}, None):
+            with self.subTest(method=method):
+                result = _details(dict(phase="CLOSE", as_of="2025-01-03T15:46:00+09:00",
+                                       theme_summary=dict(summary, leading_method=method)))
+                expected = dict(summary, leading_method=method) if method == "ABS_MEAN_V1" else summary
+                self.assertEqual(result["theme_summary"], expected)
+
+    def test_external_only_rounded_members_survive_bridge(self):
+        stocks = {"000001": {"name": "대표기업"}, "000002": {"name": "동반기업"}}
+        summary = summarize_themes(stocks, {"000001": 4, "000002": 0.004}, "2025-01-03",
+                                   map_memberships=dict.fromkeys(stocks, ["HBM"]))
+        result = _details(dict(phase="CLOSE", as_of="2025-01-03T15:46:00+09:00", theme_summary=summary))
+        self.assertEqual(result["theme_summary"], summary)
+        self.assertEqual(summary["classified_count"], 2)
+        tile, = result["theme_summary"]["leading_themes"]
+        self.assertEqual((tile["theme"], tile["count"], tile["up_count"]), ("HBM", 2, 1))
+        self.assertEqual([m["change_pct"] for m in tile["members"]], [4, 0])
 
     def test_complete_tile_totals_must_agree_with_members_after_rounding(self):
         members = [dict(symbol="000001", name="대표", change_pct=10),

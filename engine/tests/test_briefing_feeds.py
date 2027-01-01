@@ -64,6 +64,151 @@ def kr_fixture(url, *, query=None, form=None, timeout_seconds):
     ]})
 
 
+class ThemeSnapshotTests(unittest.TestCase):
+    now = NOW.astimezone(timezone.utc)
+
+    @staticmethod
+    def listing(codes, encoding="utf-8"):
+        links = "".join(f'<a href="/sise/sise_group_detail.naver?type=theme&amp;no={code}">해저 통신망{code}</a>'
+                        for code in codes)
+        return BinaryResponse(200, f'<table class="type_1"><tr><td>{links}</td></tr></table>'.encode(encoding))
+
+    @staticmethod
+    def detail(symbols):
+        rows = "".join(f'<tr><td class="name"><a href="/item/main.naver?code={s}">기업</a></td></tr>'
+                       for s in symbols)
+        return BinaryResponse(200, f'<table class="type_5">{rows}</table>'.encode())
+
+    def cached(self, code, hours):
+        return dict(source_id=str(code), label=f"해저 통신망{code}", symbols=["000001"],
+                    observed_at=(self.now - timedelta(hours=hours)).isoformat())
+
+    def test_snapshot_prioritizes_missing_then_expired_within_page_and_detail_caps(self):
+        existing = [self.cached(1, 25), self.cached(2, 23), self.cached(3, 26), self.cached(4, 27)]
+        pages = [self.listing(range(1, 6), "cp949"), self.listing(range(5, 10)), self.listing(range(10, 15))]
+        fetch = Mock(side_effect=pages + [self.detail(["000003", "000002", "000003"])] * 12)
+        result = collect_themes(snapshot=True, now=self.now, existing_groups=existing, fetch=fetch)
+        queries = [call.kwargs["query"] for call in fetch.call_args_list]
+        self.assertEqual([str(q["page"]) for q in queries[:3]], ["1", "2", "3"])
+        self.assertEqual([q["no"] for q in queries[3:]], [str(i) for i in range(5, 15)] + ["1", "3"])
+        self.assertTrue(all(0 < c.kwargs["timeout_seconds"] <= 2 for c in fetch.call_args_list))
+        self.assertEqual((result["schema_version"], result["source"], result["observed_at"], result["changed"]),
+                         (1, "NAVER_THEME", self.now.isoformat(), True))
+        groups = {g["source_id"]: g for g in result["groups"]}
+        self.assertEqual(len(result["groups"]), 14)
+        self.assertEqual(groups["2"], self.cached(2, 23))
+        self.assertEqual(groups["4"], self.cached(4, 27))
+        for code in ("1", "5", "14"):
+            self.assertEqual(groups[code], dict(source_id=code, label=f"해저 통신망{code}",
+                                                symbols=["000002", "000003"], observed_at=self.now.isoformat()))
+
+    def test_snapshot_refreshes_only_beyond_ttl_and_flags_a_new_observation(self):
+        fetch = Mock(side_effect=[self.listing([1, 2]), self.detail(["000001"])])
+        result = collect_themes(snapshot=True, max_pages=1, fetch=fetch, now=self.now,
+                                existing_groups=[self.cached(1, 24), self.cached(2, 25)])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args.kwargs["query"]["no"], "2")
+        self.assertTrue(result["changed"])
+        self.assertCountEqual(result["groups"], [self.cached(1, 24), self.cached(2, 0)])
+
+    def test_identical_refreshes_rotate_past_twelve_then_skip_fresh_groups(self):
+        saved = [self.cached(i, 25) for i in range(1, 14)]
+        for minute, expected in enumerate((list(range(1, 13)), [13], [])):
+            now = self.now + timedelta(minutes=minute)
+            fetch = Mock(side_effect=[self.listing(range(1, 14))] + [self.detail(["000001"])] * len(expected))
+            result = collect_themes(snapshot=True, max_pages=1, now=now, fetch=fetch, existing_groups=saved)
+            self.assertEqual([int(c.kwargs["query"]["no"]) for c in fetch.call_args_list[1:]], expected)
+            self.assertIs(result["changed"], bool(expected))
+            if result["changed"]:
+                saved = result["groups"]
+            self.assertEqual(len(saved), 13)
+            for group in saved:
+                stamp = self.now if group["source_id"] != "13" else (
+                    self.now + timedelta(minutes=1) if minute else self.now - timedelta(hours=25))
+                self.assertEqual(group["observed_at"], stamp.isoformat())
+                self.assertEqual(group["symbols"], ["000001"])
+
+    def test_unsuccessful_refreshes_do_not_advance_observations(self):
+        fetch = Mock(side_effect=[self.listing([1, 2]), TimeoutError(), self.detail([])])
+        result = collect_themes(snapshot=True, max_pages=1, now=self.now, fetch=fetch,
+                                existing_groups=[self.cached(1, 25), self.cached(2, 25)])
+        self.assertFalse(result["changed"])
+        self.assertCountEqual(result["groups"], [self.cached(1, 25), self.cached(2, 25)])
+
+    def test_sidebar_attributes_on_listing_and_detail_tables_are_ignored(self):
+        for marker in ('class="type_{} sidebar"', 'class="type_{}" id="aside"',
+                       'class="type_{}" role="complementary"'):
+            with self.subTest(marker=marker):
+                listing = self.listing([1]).payload.decode().replace('class="type_1"', marker.format(1))
+                detail = self.detail(["000001"]).payload.decode().replace('class="type_5"', marker.format(5))
+                fetch = Mock(side_effect=[BinaryResponse(200, listing.encode() + self.listing([2]).payload),
+                                          BinaryResponse(200, detail.encode() + self.detail(["000002"]).payload)])
+                result = collect_themes(snapshot=True, now=self.now, max_pages=1, fetch=fetch)
+                self.assertEqual(fetch.call_args.kwargs["query"]["no"], "2")
+                group, = result["groups"]
+                self.assertEqual((group["source_id"], group["symbols"]), ("2", ["000002"]))
+
+    def test_snapshot_preserves_original_timestamps_on_partial_failures(self):
+        existing = [self.cached(i, 30) for i in range(1, 6)]
+        fetch = Mock(side_effect=[self.listing(range(1, 6)), self.listing([]), TimeoutError(),
+                                  BinaryResponse(503, b""), self.detail([]),
+                                  BinaryResponse(200, b"x" * 2_000_001), self.detail(["000009"])])
+        result = collect_themes(snapshot=True, now=self.now, existing_groups=existing, fetch=fetch)
+        groups = {g["source_id"]: g for g in result["groups"]}
+        for code in range(1, 5):
+            self.assertEqual(groups[str(code)], self.cached(code, 30))
+        self.assertEqual(groups["5"]["symbols"], ["000009"])
+        self.assertEqual(groups["5"]["observed_at"], self.now.isoformat())
+        self.assertTrue(result["changed"])
+
+    def test_snapshot_stops_at_ten_seconds_and_preserves_expired_group(self):
+        elapsed = 0
+
+        def fetch(url, *, query, timeout_seconds):
+            nonlocal elapsed
+            if "page" in query:
+                elapsed = 9.5
+                return self.listing([1, 2])
+            self.assertEqual(query["no"], "1")
+            self.assertEqual(timeout_seconds, 0.5)
+            elapsed = 10.1
+            return self.detail(["000002"])
+
+        with patch("stock_assistant.briefing_feeds.monotonic", side_effect=lambda: elapsed):
+            result = collect_themes(snapshot=True, max_pages=1, fetch=fetch, now=self.now,
+                                    existing_groups=[self.cached(1, 25), self.cached(2, 25)])
+        self.assertEqual(elapsed, 10.1)
+        self.assertFalse(result["changed"])
+        self.assertCountEqual(result["groups"], [self.cached(1, 25), self.cached(2, 25)])
+
+    def test_snapshot_rejects_sidebar_bad_links_and_unsafe_labels_and_caps_members(self):
+        link = '<a href="/sise/sise_group_detail.naver?type=theme&amp;no=1">해저 통신망</a>'
+        invalid = (link.replace('href="/', 'href="https://example.invalid/') + link.replace("no=1", "no=1234567")
+                   + link.replace("type=theme", "type=sector") + link.replace("해저 통신망", "관리종목")
+                   + link.replace("해저 통신망", "&lt;script&gt;") + link.replace("해저 통신망", "해저\u202e망"))
+        html = (f'<aside><table class="type_1">{link}</table></aside>'
+                f'<table class="type_1">{invalid}{link.replace("no=1", "no=2")}</table>')
+        fetch = Mock(side_effect=[BinaryResponse(200, html.encode()), self.detail(f"{i:06}" for i in range(501))])
+        result = collect_themes(snapshot=True, now=self.now, max_pages=1, fetch=fetch)
+        group, = result["groups"]
+        self.assertEqual((group["source_id"], group["label"]), ("2", "해저 통신망"))
+        self.assertEqual(group["symbols"], [f"{i:06}" for i in range(500)])
+
+    def test_map_labels_normalize_nfc_aliases_and_reject_noise(self):
+        from stock_assistant.briefing_themes import map_theme_label
+
+        self.assertEqual(map_theme_label("ITO"), "IT 운영")
+        self.assertEqual(map_theme_label("  해저   통신망 "), "해저 통신망")
+        self.assertEqual(map_theme_label("가" * 40), "가" * 40)
+        for raw in (None, 5, [], "가", "가" * 41, "정치인 인맥", "대선", "총선", "탄핵", "관리종목", "투자경고",
+                    "투자위험", "정리매매", "스팩", "SPAC", "품절주", "우선주", "동전주", "지주사", "신규상장"):
+            with self.subTest(raw=raw):
+                self.assertEqual(map_theme_label(raw), "")
+        for char in "\x00\x1f\x7f\ud800\u061c\u200e\u202e\u2066\u2069<>&\"'`":
+            with self.subTest(code=ord(char)):
+                self.assertEqual(map_theme_label("해저" + char + "통신망"), "")
+
+
 class PublicFeedTests(unittest.TestCase):
     def test_theme_pages_are_bounded_and_ignore_prices_unrelated_links_and_broken_groups(self):
         listing = "".join(f'<a href="/sise/sise_group_detail.naver?type=theme&amp;no={i}">{name}</a>'

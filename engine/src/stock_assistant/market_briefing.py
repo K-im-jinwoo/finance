@@ -28,7 +28,7 @@ from .briefing_feeds import (
 )
 from .briefing_theme_catalog import ALIASES
 from .briefing_themes import (BY_NAME, build_theme_dictionary, expand_related, investment_label,
-                              investment_themes, summarize_themes)
+                              investment_themes, map_theme_label, mentions_theme, related_themes, summarize_themes)
 from .daytrade.contracts import KST
 from .daytrade.ledger import APPLICATION_ID as DAYTRADE_ID, isolated_path
 from .daytrade.service_runtime import NoRedirect
@@ -129,6 +129,45 @@ def _inputs(db, kind, cutoff, *, since=None):
         if any(key in row and not _known(row[key], stamp) for key in ("observed_at", "published_at", "as_of")):
             continue
         yield symbol, row
+
+
+def _valid_theme_groups(groups, cutoff, since):
+    valid = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        code, stamp = group.get("source_id"), group.get("observed_at")
+        symbols = group.get("symbols")
+        label = map_theme_label(group.get("label"))
+        if (not isinstance(code, str) or not re.fullmatch("[0-9]{1,6}", code) or not label
+                or not _known(stamp, cutoff) or datetime.fromisoformat(stamp) < since
+                or not isinstance(symbols, list) or not 1 <= len(symbols) <= 500
+                or not all(is_korean_security_symbol(s) for s in symbols)):
+            continue
+        valid.setdefault(code, {"source_id": code, "label": label, "symbols": sorted(set(symbols)),
+                                "observed_at": stamp})
+    return list(valid.values())
+
+
+def _theme_memberships(db, cutoff, *, max_age_days=7):
+    since = cutoff - timedelta(days=max_age_days)
+    for symbol, row in _inputs(db, "briefing_theme_memberships", cutoff, since=since):
+        if (symbol != "KR" or type(row.get("schema_version")) is not int or row["schema_version"] != 1
+                or row.get("source") != "NAVER_THEME" or not isinstance(row.get("groups"), list)):
+            continue
+        if groups := _valid_theme_groups(row["groups"], cutoff, since):
+            return groups
+    return []
+
+
+def _groups_to_memberships(groups):
+    result = {}
+    for group in groups:
+        for symbol in group["symbols"]:
+            labels = result.setdefault(symbol, [])
+            if group["label"] not in labels:
+                labels.append(group["label"])
+    return result
 
 
 def _profiles(db, cutoff):
@@ -1541,7 +1580,7 @@ def _stale_claim(context, session, today):
     return bool(session and today and session < today and _TODAY_OR_LIVE.search(context))
 
 
-def _map_tile(reference, clause, themes, sectors):
+def _map_tile(reference, clause, themes, sectors, collisions):
     """A named sector and an investment theme can have different constituents."""
     label = reference[0]
     before, after = clause[:reference.start()], clause[reference.end():]
@@ -1549,7 +1588,10 @@ def _map_tile(reference, clause, themes, sectors):
     if not marker:
         marker = re.search(r"(테마|업종|섹터|KRX)(?:인|의)?\s*[:·]?\s*$", before, re.I)
     if marker:
-        return (themes if marker[1] == "테마" else sectors).get(label)
+        # An explicit but unsupported scope must fail validation, not use the stock rate.
+        return (themes if marker[1] == "테마" else sectors).get(label, {})
+    if label in collisions:
+        return None
     return themes.get(label) or sectors.get(label)
 
 
@@ -1605,7 +1647,7 @@ def _issue_evidence(issue, known, evidence):
     return primary, support, day
 
 
-def _related_symbols(symbols, issue, known, evidence):
+def _related_symbols(symbols, issue, known, evidence, *, map_only_themes=()):
     """Peers must link directly to the representative, never via another peer."""
     if not symbols:
         return []
@@ -1613,10 +1655,9 @@ def _related_symbols(symbols, issue, known, evidence):
     title = issue["title"]
     company_title = primary and (primary in title or known[primary]["name"] in title)
     if not primary:
-        primary = next((s for s in symbols if any(tag in issue["title"] for tag in investment_themes(known[s]))),
+        primary = next((s for s in symbols if any(mentions_theme(title, tag) for tag in investment_themes(known[s]))),
                        symbols[0])
-    tags = set(investment_themes(known[primary]))
-    tags = {tag for tag in tags if tag in issue["title"]} or tags
+    tags = related_themes(known[primary], title, map_only_themes)
     linked = {primary}
     for mentioned in support:
         if primary in mentioned:
@@ -1640,7 +1681,7 @@ def _related_symbols(symbols, issue, known, evidence):
 
 
 def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=None, failure=None,
-                observed_rates=None, delayed_source=False, observed_stocks=None, regular_stocks=None):
+                observed_rates=None, delayed_source=False, observed_stocks=None, regular_stocks=None, map_only_themes=()):
     started = monotonic() if started is None else started
     issue_index = None
 
@@ -1720,6 +1761,12 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
     market_rates["전 종목 평균"] = market_rates["관측 종목 평균"] = dist.get("equal_weight_avg_pct")
     labels = [_CODE.pattern, *map(re.escape, sorted(names.keys() | market_rates.keys() | map_labels, key=len, reverse=True))]
     mentions = re.compile("|".join(labels))
+    collisions = map_labels.intersection(names.keys() | known.keys() | market_rates.keys())
+
+    def map_reference(reference, clause):
+        if reference[0] in map_labels:
+            return _map_tile(reference, clause, themes, sectors, collisions)
+        return None
 
     def breadth_scope(clause, references, claim, metric, default_theme, title):
         """Return the matching session, ratio(s), denominator and directional count."""
@@ -1730,7 +1777,7 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
         if _MARKET_BREADTH.search(clause, reference.end() if reference else 0, end):
             tile = None
         elif reference and reference[0] in map_labels:
-            tile = _map_tile(reference, clause, themes, sectors)
+            tile = map_reference(reference, clause)
             if not tile:
                 return None
         elif reference and reference.start() >= start:
@@ -1765,8 +1812,8 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
         default_observed = _uses_observation(title)
         date_prefix = title + " " if _CLAIM_DATE.search(title) else ""
         prior_title = title + " " if active_snapshot == "pre_market" and not date_prefix else ""
-        title_themes = {m[0]: _map_tile(m, title, themes, sectors)
-                        for m in mentions.finditer(title) if m[0] in map_labels}
+        title_themes = {m[0]: tile for m in mentions.finditer(title)
+                        if (tile := map_reference(m, title)) is not None}
         default_theme = next(iter(title_themes.values())) if len(title_themes) == 1 else None
         markets = {_INDEX_KEYS[m[0].upper()] for m in _INDEX_NAME.finditer(title)}
         default_market = next(iter(markets)) if len(markets) == 1 else None
@@ -1836,7 +1883,10 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
                 symbol = names.get(reference[0], reference[0])
                 context = clause[reference.end():rate.start()] if reference.end() <= rate.start() else prefix
                 direction = _ARROW.split(context.split(",")[-1])[-1]
-                if symbol in known:
+                tile = map_reference(reference, clause)
+                if tile is not None:
+                    actual, basis = tile.get("avg_change_pct"), theme_session
+                elif symbol in known:
                     basis, actual = session, known[symbol].get("change_pct")
                     if source in snapshot_rates:
                         actual = snapshot_rates[source].get(symbol)
@@ -1853,15 +1903,12 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
                             actual = None
                     elif symbol in observed_rates and active_snapshot in ("pre_market", "intraday_snapshot"):
                         basis = today
-                elif symbol in map_labels:
-                    tile = _map_tile(reference, clause, themes, sectors)
-                    actual, basis = tile.get("avg_change_pct") if tile else None, theme_session
                 else:
                     actual, basis = market_rates.get(symbol), market_sessions.get(symbol)
-                kind = "stock" if symbol in known else "market"
+                kind = "stock" if tile is None and symbol in known else "market"
                 if basis and _stale_claim(date_context, basis, today):
                     return reject(field, "stale_rate_claim", kind)
-                if symbol not in known and (observed_claim or source in snapshot_rates):
+                if kind != "stock" and (observed_claim or source in snapshot_rates):
                     actual = None
                 if actual is None or not _matches_rate(rate, Decimal(str(actual)), suffix, direction):
                     return reject(field, "rate_mismatch", kind, actual, float(number))
@@ -1904,7 +1951,7 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
             related.append(item["symbol"])
         live_issue = delayed_source and _uses_observation(issue["detail"], default_observed=default_observed)
         badges = observed_stocks if live_issue and observed_stocks else issue_stocks or known
-        related = _related_symbols(related, issue, known, evidence)
+        related = _related_symbols(related, issue, known, evidence, map_only_themes=map_only_themes)
         section = _issue_price_section(issue, evidence)
         stocks = [_issue_stock(known[s], badges) for s in related]
         for row in stocks:
@@ -1935,7 +1982,8 @@ def _commentary(data, known, evidence, issue_stocks=None, *, attempt=1, started=
 def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
                           as_of: datetime | None = None, daytrade_root: Path | None = None,
                           ai_mode="auto", hermes_bin=None, hermes_profile="stock-market",
-                          fetch_live_news=False, live_feeds="off", toss_fetch=None, _fresh_kr=None) -> dict:
+                          fetch_live_news=False, live_feeds="off", toss_fetch=None, _fresh_kr=None,
+                          _fresh_themes=None) -> dict:
     if ai_mode not in ("auto", "hermes", "off"):
         raise ValueError("expected auto, hermes or off")
     if live_feeds not in ("auto", "off"):
@@ -1985,10 +2033,12 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
             sources["daytrade"] = daytrade
     with _readonly(store.path) as db:
         morning = _morning(db, cutoff) if phase != "PRE_MARKET" else {}
+        saved_groups = _theme_memberships(db, cutoff)
+        profiles = _profiles(db, cutoff)
     live_news = []
     live = {}
     sectors = {}
-    external_themes = {}
+    external_themes = _groups_to_memberships(saved_groups)
     if automatic:
         priorities = _followup(morning, {}, None, today, comparison_base)
         priority = [row["symbol"] for row in priorities + movers["turnover"] + movers["gainers"] + movers["losers"]]
@@ -2009,11 +2059,24 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
         live["market_overview"] = collect_kr_flow(cutoff, phase, movers["session"], clock=lambda: datetime.now(timezone.utc))
         sectors = collect_sectors(movers["session"])
         if stocks or observed:
-            external_themes = collect_themes()
-    with _readonly(store.path) as db:
-        profiles = _profiles(db, cutoff)
-    dictionary = build_theme_dictionary(securities, profiles, sectors, symbols=stocks.keys() | observed.keys(),
-                                        external_themes=external_themes)
+            try:
+                collected = collect_themes(snapshot=True, existing_groups=saved_groups, now=cutoff)
+            except (HTTPException, OSError, ProviderError, ValueError, OverflowError):
+                collected = None
+            if isinstance(collected, dict) and isinstance(collected.get("groups"), list):
+                active_groups = _valid_theme_groups(collected["groups"], cutoff, cutoff - timedelta(days=7))
+                if active_groups:
+                    external_themes = _groups_to_memberships(active_groups)
+                    if collected.get("changed") and _fresh_themes is not None:
+                        _fresh_themes.update(schema_version=1, source="NAVER_THEME",
+                                             observed_at=cutoff.isoformat(), groups=active_groups)
+            elif isinstance(collected, dict) and collected and all(
+                    is_korean_security_symbol(s) and isinstance(labels, (list, tuple))
+                    for s, labels in collected.items()):
+                external_themes = collected
+    dictionary = build_theme_dictionary(securities, profiles, sectors, symbols=stocks.keys() | observed.keys())
+    map_only_themes = {label for labels in external_themes.values() for raw in labels
+                       if (label := map_theme_label(raw))}
     for universe in (stocks, observed):
         for symbol, stock in universe.items():
             stock.update(dictionary[symbol])
@@ -2024,7 +2087,8 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
         leaders = movers["gainers"][:1] + movers["turnover"][:1] + movers["gainers"][1:] + movers["turnover"][1:]
         if phase == "PRE_MARKET" or movers["session"] != day:
             leaders = [observed[s] for s in rising[:4]] + leaders
-        ranked_themes = summarize_themes(stocks, changes, session).get("leading_themes", [])
+        ranked_themes = summarize_themes(stocks, changes, session, map_memberships=external_themes,
+                                         turnover_basis=movers.get("turnover_basis")).get("leading_themes", [])
         live_news = _live_news(leaders, (stock_db, research_db), names, saved_news,
                                dictionary=dictionary, leading_themes=ranked_themes)
     if live or live_news:
@@ -2063,7 +2127,8 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
                 "movers": movers, "sources": sources, "schedule": schedule, **feeds,
                 snapshot.key: section,
                 "theme_summary": summarize_themes(stocks, changes, session,
-                                                  _today(news, date.fromisoformat(session)) if session else []),
+                                                  _today(news, date.fromisoformat(session)) if session else [],
+                                                  map_memberships=external_themes, turnover_basis=movers.get("turnover_basis")),
                 "distribution": _distribution(changes, session, securities, universe_count, source),
                 "upper_limits": _upper_limits(changes, stocks, session, reasons),
                 "news_keywords": _keywords(today_news),
@@ -2128,7 +2193,7 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
                     commentary = _commentary(response, known, evidence, issue_stocks, attempt=attempt,
                                              started=started, failure=failure, observed_rates=observed_rates,
                                              delayed_source=delayed_source, observed_stocks=observed if delayed_source else None,
-                                             regular_stocks=stocks)
+                                             regular_stocks=stocks, map_only_themes=map_only_themes)
                     if commentary:
                         break
                     correction = "{field} / {reason}".format(**failure)
@@ -2143,16 +2208,16 @@ def build_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
         price_section = _issue_price_section(issue, evidence)
         if price_section in ("after_hours", "pre_market"):
             if price_section == snapshot.key:
-                expand_related([issue], observed)
+                expand_related([issue], observed, map_only_themes=map_only_themes)
         elif delayed_source and _uses_observation(issue["detail"], default_observed=_uses_observation(issue["title"])):
-            expand_related([issue], observed)
+            expand_related([issue], observed, map_only_themes=map_only_themes)
         else:
             use_snapshot = use_observed and price_section not in ("regular", "prior_daily")
-            expand_related([issue], stocks, observed if use_snapshot else None)
+            expand_related([issue], stocks, observed if use_snapshot else None, map_only_themes=map_only_themes)
         # Apply the same rule to fallback cards and to any peers added after AI validation.
         rows = {row["symbol"]: row for row in issue["stocks"] if row["symbol"] in known or row["symbol"] in issue_stocks}
         candidates = {**known, **{s: issue_stocks[s] for s in rows if s in issue_stocks}}
-        allowed = _related_symbols(list(rows), issue, candidates, evidence)
+        allowed = _related_symbols(list(rows), issue, candidates, evidence, map_only_themes=map_only_themes)
         issue["stocks"] = [rows[s] if s in rows else _issue_stock(candidates[s], issue_stocks) for s in allowed]
     if phase == "PRE_MARKET" and observed:
         tracked = {}
@@ -2175,8 +2240,9 @@ def publish_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
     if observed_at is not None and validate_analysis_time(observed_at, label="observed_at") < validate_analysis_time(
             as_of or datetime.now(timezone.utc)):
         raise ValueError("observed_at must be at or after as_of")
-    fresh_kr = {}
-    payload = build_market_briefing(phase, stock_db=stock_db, research_db=research_db, _fresh_kr=fresh_kr,
+    fresh_kr, fresh_themes = {}, {}
+    payload = build_market_briefing(phase, stock_db=stock_db, research_db=research_db,
+                                    _fresh_kr=fresh_kr, _fresh_themes=fresh_themes,
                                     as_of=as_of, daytrade_root=daytrade_root, ai_mode=ai_mode,
                                     fetch_live_news=fetch_live_news, live_feeds=live_feeds, toss_fetch=toss_fetch,
                                     hermes_bin=hermes_bin, hermes_profile=hermes_profile)
@@ -2186,6 +2252,8 @@ def publish_market_briefing(phase: str, *, stock_db: Path, research_db: Path,
     if live_feeds == "auto" and as_of is None:
         if payload["us_market"]["present"]:
             pending.append(("briefing_us_market", "US", payload["us_market"]))
+        if fresh_themes:
+            pending.append(("briefing_theme_memberships", "KR", fresh_themes))
         if fresh_kr:
             pending.append(("briefing_kr_flow", "KR", {**fresh_kr, "phase": payload["phase"]}))
     identifier = store.put_many(pending, observed_at=observed_at)[0]

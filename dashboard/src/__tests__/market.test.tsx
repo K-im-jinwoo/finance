@@ -443,3 +443,108 @@ it('starts with a collapsed archive on phones and returns to the selected articl
   expect(archive.open).toBe(false)
   expect(screen.getByText(/과거 원문/)).toBeTruthy()
 })
+
+const comparisonRates = [22.6, 17.1, 16.5, 16, 15.4, 14.1, 12.9, 10.1, 9.8, 9.6, 9.6, 9.5]
+const rankedTiles = [...comparisonRates, -8, -3, 2.99, -0.1].map((rate, i) => ({
+  ...securityTile, theme: '순위' + (i + 1), avg_change_pct: rate, weight: Math.abs(rate),
+}))
+const rankedSummary = { ...themeSummary, leading_themes: rankedTiles, sector_map: [sectorTile] }
+const absoluteSummary = { ...rankedSummary, leading_method: 'ABS_MEAN_V1' as const }
+const themeGroup = () => screen.getByRole('group', { name: '테마별 평균 등락률' })
+
+it('allocates the twelve comparison tiles within 2% of absolute mean area without overlap', () => {
+  render(<ThemeMap data={absoluteSummary} live />)
+  expect(screen.getByText(/면적은 평균 등락률의 절댓값에 비례하며/)).toBeTruthy()
+  const group = themeGroup()
+  expect(within(group).getAllByRole('button')).toHaveLength(12)
+  const height = parseFloat(group.style.height)
+  const total = comparisonRates.reduce((a, b) => a + b)
+  // Horizontal coordinates are percentages and vertical coordinates are pixels.
+  const cells = comparisonRates.map((rate, i) => {
+    const { style } = within(group).getByRole('button', { name: new RegExp('^순위' + (i + 1) + ' ·') })
+    const x = parseFloat(style.left), y = parseFloat(style.top)
+    const w = parseFloat(style.width), h = parseFloat(style.height)
+    const expected = 100 * height * rate / total
+    expect(Math.abs(w * h / expected - 1)).toBeLessThanOrEqual(0.02)
+    expect(x >= 0 && y >= 0 && x + w <= 100.0001 && y + h <= height + 0.0001).toBe(true)
+    return { x, y, w, h }
+  })
+  for (const [i, a] of cells.entries()) {
+    for (const b of cells.slice(i + 1)) {
+      expect(a.x + a.w <= b.x + 0.0001 || b.x + b.w <= a.x + 0.0001 ||
+        a.y + a.h <= b.y + 0.0001 || b.y + b.h <= a.y + 0.0001).toBe(true)
+    }
+  }
+})
+
+it('expands to sixteen solid tiles with signed tiers and resets on the sector tab', () => {
+  render(<ThemeMap data={absoluteSummary} live />)
+  fireEvent.click(screen.getByRole('button', { name: '전체 16개 테마 보기' }))
+  const tiles = within(themeGroup()).getAllByRole('button')
+  expect(tiles).toHaveLength(16)
+  for (const [i, tile] of tiles.entries()) {
+    const rate = rankedTiles[i].avg_change_pct
+    expect(tile.classList.contains('tile-solid')).toBe(true)
+    expect(tile.classList.contains('tier-' + (i < 8 ? 3 : i < 14 ? 2 : 1))).toBe(true)
+    expect(tile.getAttribute('aria-label')).toContain((rate > 0 ? '+' : '') + rate + '%')
+  }
+  fireEvent.focus(tiles[15])
+  expect(tiles[15].getAttribute('aria-pressed')).toBe('true')
+  expect(within(screen.getByRole('status')).getByText('순위16')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '상위 12개만 보기' }))
+  expect(within(themeGroup()).getAllByRole('button')).toHaveLength(12)
+  fireEvent.click(screen.getByRole('button', { name: '업종맵' }))
+  expect(screen.getByText(/KRX 업종.*종목 수와 평균 변동 폭/)).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^일반서비스 ·/ }).classList.contains('tile-solid')).toBe(false)
+})
+
+it('keeps the same ranking in the narrow list and restores the plot on resize', () => {
+  let resize: (entries: { contentRect: { width: number } }[]) => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: typeof resize) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  render(<ThemeMap data={absoluteSummary} live />)
+  act(() => resize([{ contentRect: { width: 320 } }]))
+  expect(themeGroup().classList.contains('market-map-list')).toBe(true)
+  expect(within(themeGroup()).getAllByRole('button').map(b => b.getAttribute('aria-label')?.split(' · ')[0]))
+    .toEqual(rankedTiles.slice(0, 12).map(t => t.theme))
+  act(() => resize([{ contentRect: { width: 720 } }]))
+  expect(themeGroup().classList.contains('market-map-plot')).toBe(true)
+})
+
+it('preserves all sixteen legacy leading tiles, original caption and sector navigation', () => {
+  render(<ThemeMap data={rankedSummary} live />)
+  expect(within(themeGroup()).getAllByRole('button')).toHaveLength(16)
+  expect(themeGroup().querySelector('.tile-solid')).toBeNull()
+  expect(screen.getByText('2종목 이상인 투자 테마의 평균 등락률입니다. 면적은 등락 폭과 방향, 거래대금, 뉴스 수를 반영합니다.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '업종맵' }))
+  expect(screen.getByRole('group', { name: '업종별 평균 등락률' })).toBeTruthy()
+})
+
+it('switches to a ranked list for a subpixel cell at 720px and restores a balanced treemap', () => {
+  let resize: (entries: { contentRect: { width: number } }[]) => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: typeof resize) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  const extremes = [30, 0.01].map((rate, i) => ({ ...rankedTiles[i], avg_change_pct: rate, weight: rate }))
+  const { rerender } = render(<ThemeMap data={{ ...absoluteSummary, leading_themes: extremes }} live />)
+  act(() => resize([{ contentRect: { width: 720 } }]))
+  expect(themeGroup().classList.contains('market-map-list')).toBe(true)
+  const buttons = within(themeGroup()).getAllByRole('button')
+  expect(buttons.map(b => b.getAttribute('aria-label')?.split(' · ').slice(0, 2)))
+    .toEqual([['순위1', '+30%'], ['순위2', '+0.01%']])
+  fireEvent.focus(buttons[1])
+  expect(buttons[1].getAttribute('aria-pressed')).toBe('true')
+
+  const balanced = rankedTiles.map(tile => ({ ...tile, avg_change_pct: 5, weight: 5 }))
+  rerender(<ThemeMap data={{ ...absoluteSummary, leading_themes: balanced }} live />)
+  expect(themeGroup().classList.contains('market-map-plot')).toBe(true)
+  expect(within(themeGroup()).getAllByRole('button')).toHaveLength(12)
+  fireEvent.click(screen.getByRole('button', { name: '전체 16개 테마 보기' }))
+  expect(themeGroup().classList.contains('market-map-plot')).toBe(true)
+  expect(within(themeGroup()).getAllByRole('button')).toHaveLength(16)
+})
